@@ -51,11 +51,11 @@ const RING_GROWTH: f32 = 30.0;
 const BURST_AT_SECONDS: f32 = 0.03;
 const PARTICLE_COUNT: usize = 22;
 const GRAVITY: f32 = 900.0;
-const CLAY_DEEP: D2D1_COLOR_F = style::direct2d(palette::rgb(0xB8, 0x5C, 0x3E, 1.0));
-const ENGLISH_GREY: D2D1_COLOR_F = style::direct2d(palette::rgb(0x7F, 0x7A, 0x72, 1.0));
-const ENGLISH_GREY_LIGHT: D2D1_COLOR_F = style::direct2d(palette::rgb(0x99, 0x94, 0x8A, 1.0));
+const CLAY_DEEP: D2D1_COLOR_F = style::direct2d(palette::rgb(0x36, 0x6F, 0xD1, 1.0));
+const ENGLISH_GREY: D2D1_COLOR_F = style::direct2d(palette::rgb(0x4A, 0x52, 0x62, 1.0));
+const ENGLISH_GREY_LIGHT: D2D1_COLOR_F = style::direct2d(palette::rgb(0x65, 0x70, 0x85, 1.0));
 /// A faint light edge, so the dark tile stands off a dark editor.
-const TILE_EDGE: D2D1_COLOR_F = style::direct2d(palette::rgb(0xF0, 0xEE, 0xE6, 0.22));
+const TILE_EDGE: D2D1_COLOR_F = style::direct2d(palette::rgb(0xF3, 0xF5, 0xF8, 0.22));
 const FRAME: Duration = Duration::from_millis(16);
 
 const VIETNAMESE_GLYPHS: [&str; 12] = ["á", "ầ", "ả", "ỗ", "ự", "đ", "ê", "ơ", "ư", "ă", "ẽ", "ạ"];

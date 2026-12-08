@@ -2,7 +2,6 @@
 //! the control panel's look, the quiet text buttons, the outcome mark, and the Win32 EDIT
 //! controls that stand in for text inputs. The look itself comes from `style` and `palette`.
 
-use std::ffi::c_void;
 use std::sync::Once;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
@@ -18,9 +17,9 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    AddFontMemResourceEx, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET,
-    DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, GetMonitorInfoW, HFONT, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, UpdateWindow,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
+    FF_DONTCARE, FW_NORMAL, GetMonitorInfoW, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
@@ -47,7 +46,6 @@ pub const MESSAGE_EDIT_ENTER: u32 = WM_APP + 10;
 /// Posted by an edit control when Tab is pressed in it; `wparam` is the edit's handle.
 pub const MESSAGE_EDIT_TAB: u32 = WM_APP + 11;
 
-const FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 const EDIT_SUBCLASS_ID: usize = 1;
 /// EM_SETLIMITTEXT, which lives in a feature this crate does not otherwise need.
 const EDIT_SET_LIMIT: u32 = 0x00C5;
@@ -59,7 +57,7 @@ pub const ICON_CANCEL: char = '\u{E711}';
 pub const INK_PANEL: Rgba = blend(palette::INK, palette::TEXT, palette::HOVER.alpha);
 /// The one colour the control panel does not have: a finished action needs a mark that is not
 /// the accent, so a success and a failure differ in colour as well as in shape.
-pub const SUCCESS: Rgba = palette::rgb(0x8F, 0xB5, 0x7A, 1.0);
+pub const SUCCESS: Rgba = palette::rgb(0x6E, 0xC8, 0x8B, 1.0);
 
 const fn blend(base: Rgba, over: Rgba, amount: f32) -> Rgba {
     Rgba {
@@ -233,8 +231,7 @@ pub fn show(hwnd: HWND) {
 
 fn dark_frame(hwnd: HWND) {
     let dark = BOOL(1);
-    // The caption colour is a COLORREF, blue in the high byte: the ink colour 1F1E1D.
-    let caption: u32 = 0x001D_1E1F;
+    let caption = palette::CAPTION_COLORREF;
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -534,21 +531,8 @@ pub fn button_row(graphics: &Graphics, labels: &[&str], top: f32, right_edge: f3
     layout::button_rects(top, right_edge, &widths)
 }
 
-/// The bundled mono font as a GDI font for the EDIT controls, which cannot use DirectWrite's
-/// private collection. The font is added to this process only.
+/// The system UI font as a GDI font for the EDIT controls so they match DirectWrite labels.
 pub fn create_input_font(scale: f32) -> HFONT {
-    static FONT_ADDED: Once = Once::new();
-    FONT_ADDED.call_once(|| {
-        let added = 0u32;
-        unsafe {
-            AddFontMemResourceEx(
-                FONT_BYTES.as_ptr() as *const c_void,
-                FONT_BYTES.len() as u32,
-                None,
-                &added,
-            );
-        }
-    });
     let pixel_height = (style::LABEL_SIZE * scale).round() as i32;
     unsafe {
         CreateFontW(
@@ -565,7 +549,7 @@ pub fn create_input_font(scale: f32) -> HFONT {
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            &HSTRING::from(style::MONO_FAMILY),
+            &HSTRING::from(style::GDI_UI_FAMILY),
         )
     }
 }
@@ -692,7 +676,8 @@ mod tests {
 
     #[test]
     fn the_input_panel_is_the_ink_lifted_by_the_hover_wash() {
-        let expected = 0x1F as f32 / 255.0 + (0xF0 - 0x1F) as f32 / 255.0 * 0.07;
+        let expected =
+            palette::INK.red + (palette::TEXT.red - palette::INK.red) * palette::HOVER.alpha;
         assert!((INK_PANEL.red - expected).abs() < 1e-6);
         assert_eq!(INK_PANEL.alpha, 1.0);
     }

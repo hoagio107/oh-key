@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{app_log, http};
 
-const RELEASES: &str = "https://github.com/anxuanng/oh-key/releases";
-const TAG_PAGE_PREFIX: &str = "https://github.com/anxuanng/oh-key/releases/tag/";
+const RELEASES: &str = concat!("https://github.com/", env!("OH_KEY_REPO"), "/releases");
+const TAG_PAGE_PREFIX: &str = concat!("https://github.com/", env!("OH_KEY_REPO"), "/releases/tag/");
 /// Set while a freshly installed version has not yet proved it keeps running.
 const PROBATION_FILE: &str = "update-unconfirmed.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -450,18 +450,20 @@ mod tests {
 
     #[test]
     fn reads_the_tag_from_the_redirect() {
-        let url = "https://github.com/anxuanng/oh-key/releases/tag/v0.5.0";
-        assert_eq!(tag_from_release_url(url).as_deref(), Some("v0.5.0"));
+        let repo = env!("OH_KEY_REPO");
+        let url = format!("https://github.com/{repo}/releases/tag/v0.5.0");
+        assert_eq!(tag_from_release_url(&url).as_deref(), Some("v0.5.0"));
         assert_eq!(
-            tag_from_release_url("https://github.com/anxuanng/oh-key/releases"),
+            tag_from_release_url(&format!("https://github.com/{repo}/releases")),
             None
         );
         assert_eq!(tag_from_release_url("https://x/releases/tag/a/b"), None);
-        let with_nul = "https://github.com/anxuanng/oh-key/releases/tag/v0.5.0\0";
-        assert_eq!(tag_from_release_url(with_nul).as_deref(), Some("v0.5.0"));
-        let other_host = "https://evil.example/anxuanng/oh-key/releases/tag/v0.5.0";
-        assert_eq!(tag_from_release_url(other_host), None);
-        let other_repo = "https://github.com/someone/else/releases/tag/v0.5.0";
+        let with_nul = format!("https://github.com/{repo}/releases/tag/v0.5.0\0");
+        assert_eq!(tag_from_release_url(&with_nul).as_deref(), Some("v0.5.0"));
+        let other_host = format!("https://evil.example/{repo}/releases/tag/v0.5.0");
+        assert_eq!(tag_from_release_url(&other_host), None);
+        let other_repo =
+            "https://github.com/invalid-other-owner/invalid-other-repo/releases/tag/v0.5.0";
         assert_eq!(tag_from_release_url(other_repo), None);
     }
 

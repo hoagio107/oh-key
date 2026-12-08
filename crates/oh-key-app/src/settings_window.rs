@@ -247,8 +247,7 @@ fn register_class(graphics: &Graphics) {
 
 fn dark_frame(hwnd: HWND) {
     let dark = BOOL(1);
-    // The caption colour is a COLORREF, blue in the high byte: the ink colour 1F1E1D.
-    let caption: u32 = 0x001D_1E1F;
+    let caption = crate::palette::CAPTION_COLORREF;
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,

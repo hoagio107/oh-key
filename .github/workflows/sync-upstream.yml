@@ -1,0 +1,82 @@
+name: sync-upstream
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: "Force building and publishing a release for the current version"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.prepare.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Sync with upstream anxuanng/oh-key
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/anxuanng/oh-key.git 2>/dev/null || git remote set-url upstream https://github.com/anxuanng/oh-key.git
+          git fetch upstream main --no-tags
+          git merge --no-edit upstream/main
+          git push origin main
+
+      - name: Check whether a fork release is needed
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_RELEASE: ${{ inputs.force_release }}
+        shell: bash
+        run: |
+          version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          tag="v$version"
+          has_release=false
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            has_release=true
+          fi
+          if [ "$has_release" = "false" ] || [ "$FORCE_RELEASE" = "true" ]; then
+            if [ "$FORCE_RELEASE" = "true" ] && [ "$has_release" = "true" ]; then
+              gh release delete "$tag" --repo "${{ github.repository }}" --yes
+            fi
+            if [ "$FORCE_RELEASE" = "true" ]; then
+              git tag -f "$tag" HEAD
+              git push -f origin "refs/tags/$tag"
+            elif ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              git tag "$tag" HEAD
+              git push origin "refs/tags/$tag"
+            else
+              tag_sha="$(git rev-list -n 1 "refs/tags/$tag")"
+              head_sha="$(git rev-parse HEAD)"
+              if [ "$tag_sha" != "$head_sha" ]; then
+                git tag -f "$tag" HEAD
+                git push -f origin "refs/tags/$tag"
+              fi
+            fi
+            echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release $tag already exists on ${{ github.repository }}."
+            echo "release_tag=" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: sync
+    if: needs.sync.outputs.release_tag != ''
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+    with:
+      release_tag: ${{ needs.sync.outputs.release_tag }}

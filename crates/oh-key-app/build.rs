@@ -21,6 +21,9 @@ struct IconImage<'icon> {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=OH_KEY_REPO");
+    let repo = resolve_repo();
+    println!("cargo:rustc-env=OH_KEY_REPO={repo}");
     println!("cargo:rerun-if-changed={ICON_PATH}");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -33,6 +36,39 @@ fn main() {
     let resource_path = output_folder.join("oh-key-icon.res");
     write_resource_file(&resource_path, &images);
     println!("cargo:rustc-link-arg-bins={}", resource_path.display());
+}
+
+fn resolve_repo() -> String {
+    if let Ok(repo) = std::env::var("OH_KEY_REPO") {
+        let trimmed = repo.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(output) = std::process::Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .output()
+        && output.status.success()
+        && let Some(repo) = parse_github_repo(&String::from_utf8_lossy(&output.stdout))
+    {
+        return repo;
+    }
+    "anxuanng/oh-key".to_string()
+}
+
+fn parse_github_repo(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let without_suffix = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let path = without_suffix
+        .strip_prefix("https://github.com/")
+        .or_else(|| without_suffix.strip_prefix("http://github.com/"))
+        .or_else(|| without_suffix.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| without_suffix.strip_prefix("git@github.com:"))?;
+    let (owner, repo) = path.split_once('/')?;
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> u16 {

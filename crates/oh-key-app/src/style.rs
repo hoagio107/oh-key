@@ -14,17 +14,20 @@ pub const HOVER: D2D1_COLOR_F = direct2d(palette::HOVER);
 pub const ACCENT: D2D1_COLOR_F = direct2d(palette::ACCENT);
 pub const ACCENT_SOFT: D2D1_COLOR_F = direct2d(palette::ACCENT_SOFT);
 
-/// The bundled JetBrains Mono (SIL OFL, `assets/fonts`), loaded as a private font.
+/// System UI fonts with full Vietnamese support, preferring Windows 11's variable face.
+pub const UI_FAMILIES: &[&str] = &["Segoe UI Variable Text", "Segoe UI"];
+pub const GDI_UI_FAMILY: &str = "Segoe UI";
+/// The bundled JetBrains Mono (SIL OFL, `assets/fonts`), kept for the single-letter V/E badges.
 pub const MONO_FAMILY: &str = "JetBrains Mono";
-pub const LABEL_SIZE: f32 = 13.0;
+pub const LABEL_SIZE: f32 = 13.5;
 /// The oh-key mark beside a window title.
 pub const LOGO_SIZE: f32 = 18.0;
 pub const ICON_SIZE: f32 = 16.0;
 
-pub const BUTTON_RADIUS: f32 = 4.0;
+pub const BUTTON_RADIUS: f32 = 6.0;
 /// The settings window's rounder shapes.
-pub const CARD_RADIUS: f32 = 10.0;
-pub const CONTROL_RADIUS: f32 = 7.0;
+pub const CARD_RADIUS: f32 = 12.0;
+pub const CONTROL_RADIUS: f32 = 8.0;
 pub const TILE_RADIUS: f32 = 8.0;
 pub const OUTLINE_WIDTH: f32 = 1.0;
 pub const FOCUS_RING_WIDTH: f32 = 2.0;

@@ -126,12 +126,9 @@ impl Graphics {
         let (mono_fonts, font_loader) = load_private_mono_fonts(&factory)?;
         let dwrite: IDWriteFactory = factory.cast()?;
 
-        let label_format = create_format(
-            &dwrite,
-            Some(&mono_fonts),
-            style::MONO_FAMILY,
-            style::LABEL_SIZE,
-        )?;
+        let ui_family =
+            pick_system_family(&dwrite, style::UI_FAMILIES).unwrap_or(style::GDI_UI_FAMILY);
+        let label_format = create_format(&dwrite, None, ui_family, style::LABEL_SIZE)?;
         // Labels stay on one line; text that does not fit ends in "…".
         unsafe {
             label_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
