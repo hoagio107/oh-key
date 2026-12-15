@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
-use oh_key_engine::{Config, Engine, KeyResult};
+use oh_key_engine::{Config, Engine, KeyResultRef};
 use oh_key_ipc::{Settings, SharedState, ToggleHotkey, load_settings, macros_path};
 use oh_key_macro::MacroTable;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -278,19 +278,23 @@ impl Session {
     }
 
     fn handle_character(&mut self, character: char) -> Verdict {
-        let wanted = match self.engine.process_key(character) {
-            KeyResult::Composing => self.engine.preedit().to_owned(),
-            KeyResult::Commit(text) => text,
-            KeyResult::PassThrough => {
+        let edit = match self.engine.process_key_ref(character) {
+            KeyResultRef::Composing => {
+                let wanted = self.engine.preedit();
+                let edit = plan_edit(&self.sent, wanted);
+                self.sent.clear();
+                self.sent.push_str(wanted);
+                edit
+            }
+            KeyResultRef::Commit(text) => {
+                let edit = plan_edit(&self.sent, text);
+                self.sent.clear();
+                edit
+            }
+            KeyResultRef::PassThrough => {
                 self.sent.clear();
                 return Verdict::PassThrough;
             }
-        };
-        let edit = plan_edit(&self.sent, &wanted);
-        self.sent = if self.engine.is_composing() {
-            wanted
-        } else {
-            String::new()
         };
         let just_the_key = edit.backspaces == 0 && edit.text.chars().eq([character]);
         if just_the_key {
@@ -310,9 +314,10 @@ impl Session {
             return Verdict::PassThrough;
         }
         self.engine.backspace();
-        let wanted = self.engine.preedit().to_owned();
-        let edit = plan_edit(&self.sent, &wanted);
-        self.sent = wanted;
+        let wanted = self.engine.preedit();
+        let edit = plan_edit(&self.sent, wanted);
+        self.sent.clear();
+        self.sent.push_str(wanted);
         // Never passed on: an inline suggestion would take the application's backspace.
         Verdict::Swallow(edit)
     }
@@ -322,8 +327,8 @@ impl Session {
             self.reset();
             return Verdict::PassThrough;
         }
-        let final_text = self.engine.commit();
-        let edit = plan_edit(&self.sent, &final_text);
+        let final_text = self.engine.commit_ref();
+        let edit = plan_edit(&self.sent, final_text);
         self.sent.clear();
         if edit.is_empty() {
             Verdict::PassThrough

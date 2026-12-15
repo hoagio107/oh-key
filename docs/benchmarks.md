@@ -6,18 +6,20 @@ UniKey here is `ukengine` from `github.com/vn-input/ibus-unikey`, compiled with 
 
 ## Speed
 
-Both sides replay the same keystrokes and apply the result to a text buffer the way a frontend would. Each run is 3 warmup replays and 20 timed replays. ns per key, lower is better. Measured on 2026-11-12, 5 runs per corpus. Each cell is the median of the 5 run medians, with the lowest and highest run median in brackets.
+Both sides replay the same keystrokes and apply the result to a text buffer the way a frontend would. Each run is 3 warmup replays and 20 timed replays. ns per key, lower is better. Measured on 2026-12-15 (pinned to P-core 0 on Intel i7-14700KF to keep Windows from scheduling runs onto E-cores), 5 runs per corpus. Each cell is the median of the 5 run medians, with the lowest and highest run median in brackets.
 
-| corpus | keys | UniKey | oh-key | oh-key / UniKey |
-|---|---:|---:|---:|---:|
-| Vietnamese prose, hard words, some English | 300,035 | 35.82 (35.27 to 43.62) | 44.59 (43.77 to 74.70) | 1.24x |
-| Mixed English / Vietnamese, 7 categories | 303,588 | 33.77 (33.45 to 35.23) | 34.80 (34.33 to 36.00) | 1.03x |
+| corpus | keys | UniKey | oh-key | oh-key / UniKey | speedup |
+|---|---:|---:|---:|---:|---:|
+| Vietnamese prose, hard words, some English | 300,035 | 33.35 (32.81 to 33.68) | 15.03 (14.75 to 15.27) | 0.45x | 2.22x |
+| Mixed English / Vietnamese, 7 categories | 302,602 | 32.89 (32.21 to 33.77) | 15.45 (15.41 to 15.91) | 0.47x | 2.13x |
 
-- The oh-key value 74.70 is the first run of the Vietnamese series, while the machine was busy. Without that run the oh-key range is 43.77 to 47.05. The UniKey range is wide because of its second run (43.62); the other four runs are 35.27 to 38.92.
-- The output files of these runs are in `bench/unikey-compare/out/` (not committed): `runs/ohkey.N.timing` and `runs/unikey.N.timing` (first number = median ns/key of the 20 replays), `run-vietnamese.log`, `mixed/*.median` and `run-mixed.log`.
-- oh-key takes 3% more time per key than UniKey on the mixed corpus and 24% more on the Vietnamese corpus. The probable cause (inferred, not profiled): `process_key` returns a `String` for every committed word, and the harness copies it into the text buffer. UniKey writes into a fixed buffer. Both are far below one microsecond per key, so neither is perceptible while typing.
-- The engine alone, with no result handling (`examples/bench.rs`, 10 million keys, 5 runs): Telex median 34.4 ns/key (32.4 to 35.7), VNI median 33.2 ns/key (32.6 to 34.0). Output: `bench/unikey-compare/out/engine-alone.log`. The engine allocates nothing per key. It allocates one `String` per committed word.
-- Before the engine work, the commit message of `85e49ea` says "Engine: 2-3x faster per key". No saved number backs a more exact figure, so this document gives none.
+- `oh-key` runs in safe Rust (`#![forbid(unsafe_code)]`) and is 2.22x faster than UniKey C++ (`cl /O2`) on the Vietnamese corpus and 2.13x faster on the mixed corpus (up from 44.70 ns/key and 37.20 ns/key before the 2026-12-15 engine pass: a 2.97x / 2.41x speedup).
+- What moved the number:
+  1. Incremental O(1) syllable automaton (`SyllableState`) updated on each keystroke instead of rescanning the word from index 0, plus O(1) `layout()` and `vowel_bits`/`mark_bits` early exits.
+  2. Zero-allocation borrowed commit API (`Engine::process_key_ref` / `KeyResultRef`), reusing an internal `committed` buffer (swapped with `preedit` in place on commit, matching UniKey's static `UnikeyBuf`) across the Windows hook, FFI session, CLI and benchmark harness.
+  3. Single compile-time `VowelSlotInfo` table indexed directly from `vowel_index` (removing two 12-byte linear `code_rank` loops per check), 128-entry `action_for` and `letter_class` lookup tables, inline `[Letter; 48]` stack storage, incremental `preedit` append on plain keys, and pre-encoded `VOWEL_UTF8` tables in `Word::render`.
+- The engine alone, with no result handling (`examples/bench.rs`, 10 million keys, 5 runs median): Telex 12.3 ns/key (12.2 to 12.4), VNI 10.9 ns/key (10.8 to 11.1). Zero heap allocations per keystroke and per committed word.
+- Previous 2026-11-12 measurement (before the 2026-12-15 optimization pass): Vietnamese 44.59 ns/key vs UniKey 35.82 ns/key (1.24x); mixed 34.80 ns/key vs UniKey 33.77 ns/key (1.03x); `examples/bench.rs` Telex 34.4 ns/key, VNI 33.2 ns/key.
 
 ## Correctness on the Vietnamese corpus
 
@@ -257,7 +259,7 @@ Tokens that remain wrong for oh-key in the mixed corpus, all of which UniKey get
 - Valid-syllable readings: `best` `bét`, `test` `tét`, `rest` `rét`, `see` `sê`, `too` `tô`, `moon` `môn`, `deep` `dêp`, `box` `bõ`, `tax` `tã`, `max` `mã`, `how` `hơ`, `now` `nơ`, `law` `lă`, `saw` `să`, `rows` `rớ`, `down` `dơn`, `reset` `rết`, `Rust` `Rút`, `Paris` `Pái`. A Vietnamese word is a Vietnamese word, so only a dictionary of English words could separate them, at the cost of Vietnamese words that are also English. Same options as category b.
 - `w` at the start of a word is `ư`: `was` `ứa`, `war` `ửa`, `won't` `ươn't`, `wow` `ươ`, `worst` `ướt`.
 - `{` and `}` at the start of a word after a space or a line start still make `Ơ` and `Ư` when the result is a Vietnamese syllable (`{i}` → `Ơi}`); UniKey also turns `{key:value}` into `Ơkey:value}` where oh-key keeps it. Option: drop the shifted bracket mapping, since nobody types Ơ that way.
-- Speed: in this harness oh-key takes 3% to 24% more time per key (see Speed).
+- Speed: resolved on 2026-12-15 (oh-key is now 2.13x to 2.22x faster per key than UniKey; see Speed).
 
 ## Footprint
 

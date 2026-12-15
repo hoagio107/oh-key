@@ -4,7 +4,7 @@
 //! It makes the same decisions as the Windows hook: after each key only the backspaces and the
 //! changed tail are sent, and a key that adds nothing but itself passes through untouched.
 
-use oh_key_engine::{Config, Engine, InputMethod, KeyResult};
+use oh_key_engine::{Config, Engine, InputMethod, KeyResultRef};
 use oh_key_ipc::{Settings, format_settings, parse_settings};
 use oh_key_macro::MacroTable;
 
@@ -96,27 +96,28 @@ impl TypingSession {
     }
 
     pub fn process_key(&mut self, character: char) -> Outcome {
-        let wanted = match self.engine.process_key(character) {
-            KeyResult::Composing => self.engine.preedit().to_owned(),
-            KeyResult::Commit(text) => text,
-            KeyResult::PassThrough => {
+        let (backspaces, text, finished_text) = match self.engine.process_key_ref(character) {
+            KeyResultRef::Composing => {
+                let wanted = self.engine.preedit();
+                let (backspaces, text) = plan_edit(&self.sent, wanted);
+                self.sent.clear();
+                self.sent.push_str(wanted);
+                (backspaces, text, String::new())
+            }
+            KeyResultRef::Commit(committed) => {
+                let (backspaces, text) = plan_edit(&self.sent, committed);
+                self.sent.clear();
+                (backspaces, text, committed.to_owned())
+            }
+            KeyResultRef::PassThrough => {
                 self.sent.clear();
                 return self.outcome(0, String::new(), false);
             }
         };
-        let (backspaces, text) = plan_edit(&self.sent, &wanted);
-        let wanted_for_finish = wanted.clone();
-        self.sent = if self.engine.is_composing() {
-            wanted
-        } else {
-            String::new()
-        };
         let just_the_key = backspaces == 0 && text.chars().eq([character]);
         let text = if just_the_key { String::new() } else { text };
         let mut outcome = self.outcome(backspaces, text, !just_the_key);
-        if !outcome.composing {
-            outcome.finished_text = wanted_for_finish;
-        }
+        outcome.finished_text = finished_text;
         outcome
     }
 
@@ -126,9 +127,10 @@ impl TypingSession {
             return self.outcome(0, String::new(), false);
         }
         self.engine.backspace();
-        let wanted = self.engine.preedit().to_owned();
-        let (backspaces, text) = plan_edit(&self.sent, &wanted);
-        self.sent = wanted;
+        let wanted = self.engine.preedit();
+        let (backspaces, text) = plan_edit(&self.sent, wanted);
+        self.sent.clear();
+        self.sent.push_str(wanted);
         self.outcome(backspaces, text, true)
     }
 

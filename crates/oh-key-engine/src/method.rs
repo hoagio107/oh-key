@@ -16,84 +16,139 @@ pub(crate) enum HookKind {
 pub(crate) enum Action {
     /// Set a tone; 0 removes the tone.
     Tone(u8),
-    /// Circumflex on this vowel, or on whichever vowel takes one when `None`.
-    Roof(Option<char>),
+    /// Circumflex on this ASCII vowel (`b'a'`, `b'e'`, `b'o'`), or `0` for any vowel.
+    Roof(u8),
     Hook(HookKind),
     Stroke,
     /// Telex w: a hook if one fits, otherwise ư.
     TelexW,
     /// A key that stands for a fixed letter (Telex `[` `]`).
     MapLetter {
-        base: char,
+        base: u8,
         upper: bool,
     },
     /// VIQR backslash: the next key is typed literally.
     Escape,
-    None,
+    /// Alphabetic key with no input-method action.
+    PlainLetter,
+    /// Non-alphabetic boundary key with no input-method action.
+    Boundary,
 }
 
-pub(crate) fn action_for(method: InputMethod, key: char) -> Action {
-    match method {
-        InputMethod::Telex => telex_action(key, true),
-        InputMethod::SimpleTelex => telex_action(key, false),
-        InputMethod::Vni => vni_action(key),
-        InputMethod::Viqr => viqr_action(key),
-    }
-}
+const TELEX_TABLE: [Action; 128] = build_telex_table(true);
+const SIMPLE_TELEX_TABLE: [Action; 128] = build_telex_table(false);
+const VNI_TABLE: [Action; 128] = build_vni_table();
+const VIQR_TABLE: [Action; 128] = build_viqr_table();
 
-fn telex_action(key: char, full: bool) -> Action {
-    let lower = if key.is_ascii() {
-        key.to_ascii_lowercase()
+const fn default_ascii_action(byte: u8) -> Action {
+    if (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') {
+        Action::PlainLetter
     } else {
-        key.to_lowercase().next().unwrap_or(key)
-    };
-    match lower {
-        's' => Action::Tone(1),
-        'f' => Action::Tone(2),
-        'r' => Action::Tone(3),
-        'x' => Action::Tone(4),
-        'j' => Action::Tone(5),
-        'z' => Action::Tone(0),
-        'a' | 'e' | 'o' => Action::Roof(Some(lower)),
-        'd' => Action::Stroke,
-        'w' if full => Action::TelexW,
-        'w' => Action::Hook(HookKind::All),
-        '[' | '{' if full => Action::MapLetter {
-            base: 'o',
-            upper: key == '{',
-        },
-        ']' | '}' if full => Action::MapLetter {
-            base: 'u',
-            upper: key == '}',
-        },
-        _ => Action::None,
+        Action::Boundary
     }
 }
 
-fn vni_action(key: char) -> Action {
-    match key {
-        '0' => Action::Tone(0),
-        '1'..='5' => Action::Tone(key as u8 - b'0'),
-        '6' => Action::Roof(None),
-        '7' => Action::Hook(HookKind::HornOnly),
-        '8' => Action::Hook(HookKind::BreveOnly),
-        '9' => Action::Stroke,
-        _ => Action::None,
+const fn build_telex_table(full: bool) -> [Action; 128] {
+    let mut table = [Action::Boundary; 128];
+    let mut byte = 0u8;
+    while byte < 128 {
+        let lower = if byte >= b'A' && byte <= b'Z' {
+            byte + 32
+        } else {
+            byte
+        };
+        table[byte as usize] = match lower {
+            b's' => Action::Tone(1),
+            b'f' => Action::Tone(2),
+            b'r' => Action::Tone(3),
+            b'x' => Action::Tone(4),
+            b'j' => Action::Tone(5),
+            b'z' => Action::Tone(0),
+            b'a' => Action::Roof(b'a'),
+            b'e' => Action::Roof(b'e'),
+            b'o' => Action::Roof(b'o'),
+            b'd' => Action::Stroke,
+            b'w' if full => Action::TelexW,
+            b'w' => Action::Hook(HookKind::All),
+            b'[' if full => Action::MapLetter {
+                base: b'o',
+                upper: false,
+            },
+            b'{' if full => Action::MapLetter {
+                base: b'o',
+                upper: true,
+            },
+            b']' if full => Action::MapLetter {
+                base: b'u',
+                upper: false,
+            },
+            b'}' if full => Action::MapLetter {
+                base: b'u',
+                upper: true,
+            },
+            _ => default_ascii_action(byte),
+        };
+        byte += 1;
     }
+    table
 }
 
-fn viqr_action(key: char) -> Action {
-    match key {
-        '\'' => Action::Tone(1),
-        '`' => Action::Tone(2),
-        '?' => Action::Tone(3),
-        '~' => Action::Tone(4),
-        '.' => Action::Tone(5),
-        '^' => Action::Roof(None),
-        '+' | '*' => Action::Hook(HookKind::HornOnly),
-        '(' => Action::Hook(HookKind::BreveOnly),
-        'd' | 'D' => Action::Stroke,
-        '\\' => Action::Escape,
-        _ => Action::None,
+const fn build_vni_table() -> [Action; 128] {
+    let mut table = [Action::Boundary; 128];
+    let mut byte = 0u8;
+    while byte < 128 {
+        table[byte as usize] = default_ascii_action(byte);
+        byte += 1;
+    }
+    table[b'0' as usize] = Action::Tone(0);
+    table[b'1' as usize] = Action::Tone(1);
+    table[b'2' as usize] = Action::Tone(2);
+    table[b'3' as usize] = Action::Tone(3);
+    table[b'4' as usize] = Action::Tone(4);
+    table[b'5' as usize] = Action::Tone(5);
+    table[b'6' as usize] = Action::Roof(0);
+    table[b'7' as usize] = Action::Hook(HookKind::HornOnly);
+    table[b'8' as usize] = Action::Hook(HookKind::BreveOnly);
+    table[b'9' as usize] = Action::Stroke;
+    table
+}
+
+const fn build_viqr_table() -> [Action; 128] {
+    let mut table = [Action::Boundary; 128];
+    let mut byte = 0u8;
+    while byte < 128 {
+        table[byte as usize] = default_ascii_action(byte);
+        byte += 1;
+    }
+    table[b'\'' as usize] = Action::Tone(1);
+    table[b'`' as usize] = Action::Tone(2);
+    table[b'?' as usize] = Action::Tone(3);
+    table[b'~' as usize] = Action::Tone(4);
+    table[b'.' as usize] = Action::Tone(5);
+    table[b'^' as usize] = Action::Roof(0);
+    table[b'+' as usize] = Action::Hook(HookKind::HornOnly);
+    table[b'*' as usize] = Action::Hook(HookKind::HornOnly);
+    table[b'(' as usize] = Action::Hook(HookKind::BreveOnly);
+    table[b'd' as usize] = Action::Stroke;
+    table[b'D' as usize] = Action::Stroke;
+    table[b'\\' as usize] = Action::Escape;
+    table
+}
+
+#[inline]
+pub(crate) fn action_for(method: InputMethod, key: char) -> Action {
+    let code = key as usize;
+    if code < 128 {
+        return match method {
+            InputMethod::Telex => TELEX_TABLE[code],
+            InputMethod::SimpleTelex => SIMPLE_TELEX_TABLE[code],
+            InputMethod::Vni => VNI_TABLE[code],
+            InputMethod::Viqr => VIQR_TABLE[code],
+        };
+    }
+    if key.is_alphabetic() {
+        Action::PlainLetter
+    } else {
+        Action::Boundary
     }
 }

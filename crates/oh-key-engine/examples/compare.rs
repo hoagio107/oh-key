@@ -10,7 +10,7 @@ use std::fs;
 use std::hint::black_box;
 use std::time::Instant;
 
-use oh_key_engine::{Config, Engine, KeyResult};
+use oh_key_engine::{Config, Engine, KeyResultRef};
 
 const WARMUP_REPLAYS: usize = 3;
 const TIMED_REPLAYS: usize = 20;
@@ -20,13 +20,13 @@ fn replay(engine: &mut Engine, keys: &[char], text: &mut String) {
     text.clear();
     engine.reset();
     for &key in keys {
-        match engine.process_key(black_box(key)) {
-            KeyResult::Composing => {}
-            KeyResult::Commit(committed) => text.push_str(&committed),
-            KeyResult::PassThrough => text.push(key),
+        match engine.process_key_ref(black_box(key)) {
+            KeyResultRef::Composing => {}
+            KeyResultRef::Commit(committed) => text.push_str(committed),
+            KeyResultRef::PassThrough => text.push(key),
         }
     }
-    text.push_str(&engine.commit());
+    text.push_str(engine.commit_ref());
 }
 
 fn timed_nanoseconds_per_key(engine: &mut Engine, keys: &[char], text: &mut String) -> f64 {

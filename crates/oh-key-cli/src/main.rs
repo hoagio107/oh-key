@@ -1,6 +1,6 @@
 //! `oh-key-cli`: try the typing engine from a terminal.
 
-use oh_key_engine::{Config, Engine, InputMethod, KeyResult};
+use oh_key_engine::{Config, Engine, InputMethod, KeyResultRef};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
@@ -58,13 +58,13 @@ fn type_keystrokes(input_method: InputMethod, keystrokes: &str) -> String {
     });
     let mut output = String::new();
     for key in keystrokes.chars() {
-        match engine.process_key(key) {
-            KeyResult::Composing => {}
-            KeyResult::Commit(text) => output.push_str(&text),
-            KeyResult::PassThrough => output.push(key),
+        match engine.process_key_ref(key) {
+            KeyResultRef::Composing => {}
+            KeyResultRef::Commit(text) => output.push_str(text),
+            KeyResultRef::PassThrough => output.push(key),
         }
     }
-    output.push_str(&engine.commit());
+    output.push_str(engine.commit_ref());
     output
 }
 

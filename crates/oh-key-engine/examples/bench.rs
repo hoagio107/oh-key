@@ -3,7 +3,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use oh_key_engine::{Config, Engine, InputMethod, KeyResult};
+use oh_key_engine::{Config, Engine, InputMethod, KeyResultRef};
 
 const KEY_COUNT: usize = 10_000_000;
 
@@ -24,9 +24,9 @@ fn measure(label: &str, input_method: InputMethod, text: &str) {
     let started = Instant::now();
     for key_index in 0..KEY_COUNT {
         let key = keys[key_index % keys.len()];
-        match black_box(engine.process_key(black_box(key))) {
-            KeyResult::Commit(text) => committed_bytes += text.len(),
-            KeyResult::Composing | KeyResult::PassThrough => {}
+        match black_box(engine.process_key_ref(black_box(key))) {
+            KeyResultRef::Commit(text) => committed_bytes += text.len(),
+            KeyResultRef::Composing | KeyResultRef::PassThrough => {}
         }
     }
     let elapsed = started.elapsed();

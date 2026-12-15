@@ -73,16 +73,16 @@ Settings live in `$XDG_CONFIG_HOME/oh-key/config.toml` (default `~/.config/oh-ke
 
 ## Numbers
 
-Speed and correctness come from one machine: Intel i7-14700KF, 64 GB DDR4-3600, Windows 11, release builds. The machine was busy during the runs, so each speed figure is the median of 5 runs, with the range in brackets. Full tables, commands and the list of wrong words are in [docs/benchmarks.md](docs/benchmarks.md).
+Speed and correctness come from one machine: Intel i7-14700KF (pinned to P-core 0), 64 GB DDR4-3600, Windows 11, release builds. Each speed figure is the median of 5 runs, with the range in brackets. Full tables, commands and the list of wrong words are in [docs/benchmarks.md](docs/benchmarks.md).
 
 | What | oh-key | UniKey | Source |
 | --- | --- | --- | --- |
-| Median ns per key, 300,035-key Vietnamese Telex corpus | 44.59 (43.77 to 74.70) | 35.82 (35.27 to 43.62) | `bench/unikey-compare/run.ps1` |
-| Median ns per key, 303,588-key mixed English and Vietnamese corpus | 34.80 (34.33 to 36.00) | 33.77 (33.45 to 35.23) | `bench/unikey-compare/run-mixed.ps1` |
+| Median ns per key, 300,035-key Vietnamese Telex corpus | 15.03 (14.75 to 15.27) | 33.35 (32.81 to 33.68) | `bench/unikey-compare/run.ps1` |
+| Median ns per key, 302,602-key mixed English and Vietnamese corpus | 15.45 (15.41 to 15.91) | 32.89 (32.21 to 33.77) | `bench/unikey-compare/run-mixed.ps1` |
 | Wrong words in 51,140 words of Vietnamese prose | 0 | 179 | `bench/unikey-compare/run.ps1` |
 | Program size | 834,560 bytes | not measured | `tools/measure-footprint.ps1` |
 
-Both ran on 2026-11-12. oh-key takes 24% more time per key on the Vietnamese corpus (1.24x) and 3% more on the mixed corpus (1.03x). Both are far below one microsecond per key, so neither is noticeable while typing. The probable cause is that oh-key returns a `String` per committed word. This is inferred and has not been profiled. The engine had a 2-3x speed-up in commit `85e49ea`.
+Both ran on 2026-12-15. oh-key is 2.22x faster per key than UniKey on the Vietnamese corpus (0.45x time) and 2.13x faster on the mixed corpus (0.47x time), with zero allocations per keystroke and per committed word via `Engine::process_key_ref` (used by the Windows hook, FFI session, CLI and benchmark harness, matching UniKey's static buffer). Engine alone over 10 million keys (`examples/bench.rs`, 5 runs median): Telex 12.3 ns/key, VNI 10.9 ns/key. Both engines are well under one microsecond per key, so the practical win while typing is the correctness and zero-allocation hook path.
 
 The 179 UniKey errors are English words with a doubled key: `pass` becomes `pas`, `boss` becomes `bos` and `coffee` becomes `cofee`.
 
@@ -156,7 +156,7 @@ What oh-key does to cut Unikey's backspace bugs:
 - **One batch per key.** The backspaces and the new characters leave in one `SendInput` call. The next key cannot land in the middle of the edit.
 - **Unicode events, not key codes.** The result does not depend on the keyboard layout of the target app.
 - **Its own output is never read back.** Every key oh-key sends carries a marker, and the hook skips it.
-- **No allocation per key.** The engine allocates one `String` per committed word. `crates/oh-key-engine/examples/bench.rs` is the benchmark.
+- **No allocation per key or per word.** `Engine::process_key_ref` reuses internal buffers for preedit and committed words (with `process_key` kept as an owning wrapper). `crates/oh-key-engine/examples/bench.rs` is the benchmark.
 
 On macOS, an InputMethodKit controller written in Swift (`macos/`) calls the same engine through a C API in `crates/oh-key-ffi`. It replaces the changed tail of the word with `insertText`. If a field gives no cursor position, it falls back to marked text.
 

@@ -66,9 +66,39 @@ const VOWEL_CODES: &[u8; 12] = b"aABeEioOPuUy";
 /// Codes are ranked 1 to 12, so a sequence reads as a base 13 number and no
 /// two sequences share a slot. The longest sequence has three vowels.
 const SEQUENCE_SLOTS: usize = 13 * 13 * 13;
-const NOT_A_SEQUENCE: u8 = 0;
-const COMPLETE: u8 = 1;
-const INCOMPLETE: u8 = 2;
+pub(crate) const COMPLETENESS_NONE: u8 = 0;
+pub(crate) const COMPLETENESS_COMPLETE: u8 = 1;
+pub(crate) const COMPLETENESS_INCOMPLETE: u8 = 2;
+
+const K_ALLOWED_SEQUENCES: &[&[u8]] = &[
+    b"e", b"i", b"y", b"E", b"eo", b"eu", b"Eu", b"ia", b"ie", b"iE", b"ieu", b"iEu",
+];
+
+const SLOT_E: usize = sequence_slot(b"e");
+const SLOT_E_ROOF: usize = sequence_slot(b"E");
+const SLOT_I: usize = sequence_slot(b"i");
+const SLOT_Y: usize = sequence_slot(b"y");
+
+const FLAG_K_ALLOWED: u8 = 1 << 2;
+const COMPLETENESS_MASK: u8 = 0b11;
+
+#[derive(Clone, Copy)]
+pub(crate) struct VowelSlotInfo {
+    flags: u8,
+    pub allowed_finals: u8,
+}
+
+impl VowelSlotInfo {
+    #[inline]
+    pub fn completeness(self) -> u8 {
+        self.flags & COMPLETENESS_MASK
+    }
+
+    #[inline]
+    pub fn k_allowed(self) -> bool {
+        self.flags & FLAG_K_ALLOWED != 0
+    }
+}
 
 const fn code_rank(code: u8) -> usize {
     let mut index = 0;
@@ -91,156 +121,148 @@ const fn sequence_slot(sequence: &[u8]) -> usize {
     slot
 }
 
-const fn completeness_table() -> [u8; SEQUENCE_SLOTS] {
-    let mut table = [NOT_A_SEQUENCE; SEQUENCE_SLOTS];
+const fn vowel_slot_info_table() -> [VowelSlotInfo; SEQUENCE_SLOTS] {
+    let mut table = [VowelSlotInfo {
+        flags: COMPLETENESS_NONE,
+        allowed_finals: 0,
+    }; SEQUENCE_SLOTS];
     let mut index = 0;
     while index < COMPLETE_SEQUENCES.len() {
-        table[sequence_slot(COMPLETE_SEQUENCES[index])] = COMPLETE;
+        table[sequence_slot(COMPLETE_SEQUENCES[index])].flags = COMPLETENESS_COMPLETE;
         index += 1;
     }
     index = 0;
     while index < INCOMPLETE_SEQUENCES.len() {
-        table[sequence_slot(INCOMPLETE_SEQUENCES[index])] = INCOMPLETE;
+        table[sequence_slot(INCOMPLETE_SEQUENCES[index])].flags = COMPLETENESS_INCOMPLETE;
         index += 1;
     }
-    table
-}
-
-const fn allowed_finals_table() -> [u8; SEQUENCE_SLOTS] {
-    let mut table = [0; SEQUENCE_SLOTS];
+    index = 0;
+    while index < K_ALLOWED_SEQUENCES.len() {
+        table[sequence_slot(K_ALLOWED_SEQUENCES[index])].flags |= FLAG_K_ALLOWED;
+        index += 1;
+    }
     let mut group = 0;
     while group < FINALS_AFTER_SEQUENCES.len() {
         let (sequences, finals) = FINALS_AFTER_SEQUENCES[group];
-        let mut index = 0;
-        while index < sequences.len() {
-            table[sequence_slot(sequences[index])] = finals;
-            index += 1;
+        let mut seq_index = 0;
+        while seq_index < sequences.len() {
+            table[sequence_slot(sequences[seq_index])].allowed_finals = finals;
+            seq_index += 1;
         }
         group += 1;
     }
     table
 }
 
-static COMPLETENESS: [u8; SEQUENCE_SLOTS] = completeness_table();
-static ALLOWED_FINALS: [u8; SEQUENCE_SLOTS] = allowed_finals_table();
+static VOWEL_SLOT_INFO: [VowelSlotInfo; SEQUENCE_SLOTS] = vowel_slot_info_table();
 
-/// True when `sequence` is a vowel sequence that is complete as it stands.
-/// `None` means the sequence does not exist in Vietnamese at all.
-pub(crate) fn vowel_sequence_is_complete(sequence: &[u8]) -> Option<bool> {
-    match COMPLETENESS[sequence_slot(sequence)] {
-        COMPLETE => Some(true),
-        INCOMPLETE => Some(false),
-        _ => None,
+/// Single table lookup for vowel completeness, `k` compatibility, and allowed finals.
+#[inline]
+pub(crate) fn vowel_slot_info(slot: usize) -> VowelSlotInfo {
+    VOWEL_SLOT_INFO[slot]
+}
+
+/// Compact classification of an initial consonant cluster for syllable validation rules.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum InitialKind {
+    Other,
+    Q,
+    Qu,
+    Gi,
+    K,
+    Hmt,
+}
+
+const FINAL_SINGLE_TABLE: [u8; 128] = final_single_table();
+
+const fn final_single_table() -> [u8; 128] {
+    let mut table = [0u8; 128];
+    table[b'c' as usize] = FINAL_C;
+    table[b'm' as usize] = FINAL_M;
+    table[b'n' as usize] = FINAL_N;
+    table[b'p' as usize] = FINAL_P;
+    table[b't' as usize] = FINAL_T;
+    table
+}
+
+/// Bit for a single-letter final consonant, 0 when invalid.
+#[inline]
+pub(crate) fn final_bit_single(byte: u8) -> u8 {
+    let index = byte as usize;
+    if index < FINAL_SINGLE_TABLE.len() {
+        FINAL_SINGLE_TABLE[index]
+    } else {
+        0
     }
 }
 
-/// Bit set of the finals that may follow `sequence`.
-pub(crate) fn allowed_finals(sequence: &[u8]) -> u8 {
-    ALLOWED_FINALS[sequence_slot(sequence)]
-}
-
-/// Bit for a final consonant cluster, 0 when it cannot end a syllable.
-pub(crate) fn final_bit(cluster: &[u8]) -> u8 {
-    match cluster {
-        [b'c'] => FINAL_C,
-        [b'c', b'h'] => FINAL_CH,
-        [b'm'] => FINAL_M,
-        [b'n'] => FINAL_N,
-        [b'n', b'g'] => FINAL_NG,
-        [b'n', b'h'] => FINAL_NH,
-        [b'p'] => FINAL_P,
-        [b't'] => FINAL_T,
+/// Bit for a two-letter final consonant cluster (`ch`, `ng`, `nh`), 0 when invalid.
+#[inline]
+pub(crate) fn final_bit_pair(first: u8, second: u8) -> u8 {
+    match (first, second) {
+        (b'c', b'h') => FINAL_CH,
+        (b'n', b'g') => FINAL_NG,
+        (b'n', b'h') => FINAL_NH,
         _ => 0,
     }
 }
 
-/// Initial consonant clusters; `D` stands for the stroked d.
-/// Matched by length first, so a lookup compares at most a handful of bytes.
-pub(crate) fn is_initial_cluster(cluster: &[u8]) -> bool {
-    match cluster {
-        [letter] => matches!(
-            letter,
-            b'b' | b'c'
-                | b'd'
-                | b'D'
-                | b'g'
-                | b'h'
-                | b'k'
-                | b'l'
-                | b'm'
-                | b'n'
-                | b'p'
-                | b'q'
-                | b'r'
-                | b's'
-                | b't'
-                | b'v'
-                | b'x'
-        ),
-        [first, second] => matches!(
-            (first, second),
-            (b'c', b'h')
-                | (b'd', b'z')
-                | (b'g', b'h')
-                | (b'g', b'i')
-                | (b'k', b'h')
-                | (b'n', b'g')
-                | (b'n', b'h')
-                | (b'p', b'h')
-                | (b'q', b'u')
-                | (b't', b'h')
-                | (b't', b'r')
-        ),
-        [b'n', b'g', b'h'] => true,
-        _ => false,
+/// Classifies a valid two-letter initial consonant cluster; `None` when not a Vietnamese initial.
+#[inline]
+pub(crate) fn classify_initial_pair(first: u8, second: u8) -> Option<InitialKind> {
+    match ((first as u16) << 8) | (second as u16) {
+        0x6769 => Some(InitialKind::Gi), // "gi"
+        0x7175 => Some(InitialKind::Qu), // "qu"
+        0x6368 | 0x647a | 0x6768 | 0x6b68 | 0x6e67 | 0x6e68 | 0x7068 | 0x7468 | 0x7472 => {
+            Some(InitialKind::Other)
+        }
+        _ => None,
     }
 }
 
 /// The initial/vowel pairs that never occur: no "gii", no "quu", and `k`
 /// only before e, ê, i, y and the diphthongs that start with them.
-pub(crate) fn initial_accepts_vowels(initial: &[u8], sequence: &[u8]) -> bool {
+#[inline]
+pub(crate) fn initial_accepts_vowels(
+    initial: InitialKind,
+    first_vowel_index: usize,
+    info: VowelSlotInfo,
+) -> bool {
     match initial {
-        b"gi" => sequence.first() != Some(&b'i'),
-        b"qu" => sequence.first() != Some(&b'u'),
-        b"q" => false,
-        b"k" => matches!(
-            sequence,
-            b"e" | b"i"
-                | b"y"
-                | b"E"
-                | b"eo"
-                | b"eu"
-                | b"Eu"
-                | b"ia"
-                | b"ie"
-                | b"iE"
-                | b"ieu"
-                | b"iEu"
-        ),
-        _ => true,
+        InitialKind::Other | InitialKind::Hmt => true,
+        InitialKind::Gi => first_vowel_index != 5,
+        InitialKind::Qu => first_vowel_index != 9,
+        InitialKind::Q => false,
+        InitialKind::K => info.k_allowed(),
     }
 }
 
 /// "c" after i, ê or quy only starts ich, êch or quych: "dísc" and "mếc" are not words, so a
 /// marked word that stops there is given back as typed ("disc", "pics"). Three words people
 /// do write this way are kept: the interjection híc, míc (a microphone) and tíc (tíc tắc).
-pub(crate) fn final_waits_for_h(initial: &[u8], sequence: &[u8], final_bit: u8) -> bool {
+#[inline]
+pub(crate) fn final_waits_for_h(initial: InitialKind, slot: usize, final_bit: u8) -> bool {
     if final_bit != FINAL_C {
         return false;
     }
-    match sequence {
-        b"i" => !matches!(initial, b"h" | b"m" | b"t"),
-        b"E" => true,
-        b"y" => initial == b"qu",
+    match slot {
+        SLOT_I => initial != InitialKind::Hmt,
+        SLOT_E_ROOF => true,
+        SLOT_Y => initial == InitialKind::Qu,
         _ => false,
     }
 }
 
 /// Pairs that fail the vowel/final table but are still words: quynh, quỵch, giêng; quyc is the prefix of quych.
-pub(crate) fn is_vowel_final_exception(initial: &[u8], sequence: &[u8], final_bit: u8) -> bool {
+#[inline]
+pub(crate) fn is_vowel_final_exception(initial: InitialKind, slot: usize, final_bit: u8) -> bool {
     match initial {
-        b"qu" => sequence == b"y" && final_bit & (FINAL_C | FINAL_CH | FINAL_N | FINAL_NH) != 0,
-        b"gi" => matches!(sequence, b"e" | b"E") && final_bit & (FINAL_N | FINAL_NG) != 0,
+        InitialKind::Qu => {
+            slot == SLOT_Y && final_bit & (FINAL_C | FINAL_CH | FINAL_N | FINAL_NH) != 0
+        }
+        InitialKind::Gi => {
+            (slot == SLOT_E || slot == SLOT_E_ROOF) && final_bit & (FINAL_N | FINAL_NG) != 0
+        }
         _ => false,
     }
 }

@@ -15,7 +15,7 @@ mod tables;
 mod undo_idioms;
 mod word;
 
-use letter::{Letter, Mark};
+use letter::{Letter, MARK_BIT_HOOK, Mark, VOWEL_BIT_A, VOWEL_BIT_E, VOWEL_BIT_O, VOWEL_BIT_U};
 use method::{Action, HookKind, action_for};
 use word::{Validity, Word};
 
@@ -71,15 +71,45 @@ pub enum KeyResult {
     PassThrough,
 }
 
+/// Borrowed counterpart of `KeyResult` that reuses the engine's internal commit buffer
+/// so hot callers (keyboard hooks, input methods, benchmarks) allocate nothing per word.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyResultRef<'a> {
+    /// The composing word changed; show `preedit()`.
+    Composing,
+    /// A word boundary was reached: commit this text, boundary included.
+    Commit(&'a str),
+    /// The engine did not use the key and nothing is composing.
+    PassThrough,
+}
+
 /// A word never grows past this; a longer run is committed as it is.
-const MAX_WORD_LETTERS: usize = 48;
+pub(crate) const MAX_WORD_LETTERS: usize = 48;
 const LONGEST_ENGLISH_WORD: usize = 24;
 /// Bytes kept free after a committed word for the key that ended it.
 const BOUNDARY_ROOM: usize = 4;
+/// Sentinel for `tone_undo_key_index` when no tone-undo key is tracked.
+const NO_TONE_UNDO: u8 = u8::MAX;
+
+/// Fast-guard bitmask checked once at the entry of `process_key_ref`.
+const GUARD_FROZEN: u8 = 1 << 0;
+const GUARD_ESCAPE: u8 = 1 << 1;
+const GUARD_REPLAY: u8 = 1 << 2;
+const GUARD_MAPPED: u8 = 1 << 3;
+
+/// ASCII fast path for `char::is_alphabetic` so Latin keys avoid Unicode table lookups.
+#[inline]
+fn is_letter(key: char) -> bool {
+    if key.is_ascii() {
+        key.is_ascii_alphabetic()
+    } else {
+        key.is_alphabetic()
+    }
+}
 /// Backspacing over more boundary keys than this ("word.!?…") no longer reaches the word.
 const MAX_BOUNDARIES_AFTER_WORD: u8 = 8;
 
-/// A copy of up to `MAX_WORD_LETTERS` keys on the stack, so the word can be rebuilt from them
+/// Copy of up to `MAX_WORD_LETTERS` keys on the stack, so the word can be rebuilt from them
 /// without allocating.
 fn copy_keys(keys: &[char]) -> ([char; MAX_WORD_LETTERS], usize) {
     let mut copy = ['\0'; MAX_WORD_LETTERS];
@@ -105,45 +135,39 @@ fn english_rule_holds(letters: impl Iterator<Item = char>, rule: fn(&[u8]) -> bo
 
 pub struct Engine {
     config: Config,
-    word: Word,
-    /// Every key typed into the current word, used to restore it.
-    raw_keys: Vec<char>,
-    preedit: String,
-    /// The word is not Vietnamese: later letters are typed as they are.
-    frozen: bool,
+    /// Bitmask of `GUARD_*` flags: zero on the common path so one test skips frozen/escape/replay/mapped.
+    fast_guard: u8,
     /// Some key already changed the word, so restoring it can matter.
     transformed: bool,
     /// A mark key was pressed twice and its second press typed the letter.
     key_undone: bool,
-    /// Index in `raw_keys` of a tone key pressed twice to type its letter ("miss"): a later
-    /// letter means the word is foreign ("missa"), so it is given back as typed.
-    tone_undo_key_index: Option<usize>,
-    /// A mark was undone by a key typed apart from the one that set it ("posts", "seemed"):
-    /// nobody undoes a mark that way, so the word is foreign and is given back as typed.
+    /// Index in `raw_keys` of a tone key pressed twice to type its letter ("miss"), or `NO_TONE_UNDO`.
+    tone_undo_key_index: u8,
+    /// A mark was undone by a key typed apart from the one that set it ("posts", "seemed").
     undo_apart: bool,
-    escape_pending: bool,
-    /// Key that produced a fixed letter on the previous press (ww, ]]).
-    last_mapped_key: Option<char>,
     /// The last word boundary was a symbol or digit, not a space: `a[0]`, `){`, `#ff`.
     after_symbol: bool,
     /// An escape key was used in the word, so its raw keys no longer replay to what is shown.
     escaped: bool,
-    /// A backspace left the word showing exactly its typed keys (a word given back as typed):
-    /// the next key that edits it first rebuilds the word from those keys, so a tone typed
-    /// after backspacing a wrong key still lands ("vieetk", backspace, "s" gives "viết").
-    replay_pending: bool,
-    /// The last word finished by a boundary key, kept so that backspacing over the boundary
-    /// picks it back up: its keys, its text without the boundary, and `after_symbol` at its start.
-    previous_word_keys: Vec<char>,
-    previous_word_text: String,
-    previous_word_after_symbol: bool,
     /// Boundary keys typed since the previous word; 0 when there is no word to pick up.
     boundaries_after_previous_word: u8,
-    macros: Vec<(String, String)>,
-    /// A backspace took off the letter a third press of a mark key had put back ("passs"
-    /// shows "pass", then "pas"), or picked a finished word back up: a word that ends before
-    /// another key is given as it is shown.
+    /// A backspace took off the letter a third press of a mark key had put back, or picked a
+    /// finished word back up: a word that ends before another key is given as it is shown.
     ends_as_shown: bool,
+    /// Key that produced a fixed letter on the previous press (ww, ]]).
+    last_mapped_key: Option<char>,
+    word: Word,
+    /// Every key typed into the current word, used to restore it.
+    raw_keys: Vec<char>,
+    preedit: String,
+    /// The last word finished by a boundary key, kept so that backspacing over the boundary
+    /// picks it back up: its keys, its byte length inside `committed` (without the boundary),
+    /// and `after_symbol` at its start.
+    previous_word_keys: Vec<char>,
+    committed: String,
+    previous_word_len: usize,
+    previous_word_after_symbol: bool,
+    macros: Vec<(String, String)>,
     /// A second engine that types keys on the side, to see what they would show.
     trial: Option<Box<Engine>>,
 }
@@ -158,27 +182,40 @@ impl Engine {
     pub fn new(config: Config) -> Self {
         Engine {
             config,
-            word: Word::default(),
-            raw_keys: Vec::with_capacity(MAX_WORD_LETTERS),
-            preedit: String::with_capacity(MAX_WORD_LETTERS * 3),
-            frozen: false,
+            fast_guard: 0,
             transformed: false,
             key_undone: false,
-            tone_undo_key_index: None,
+            tone_undo_key_index: NO_TONE_UNDO,
             undo_apart: false,
-            escape_pending: false,
-            last_mapped_key: None,
             after_symbol: false,
             escaped: false,
-            replay_pending: false,
-            previous_word_keys: Vec::with_capacity(MAX_WORD_LETTERS),
-            previous_word_text: String::with_capacity(MAX_WORD_LETTERS * 3),
-            previous_word_after_symbol: false,
             boundaries_after_previous_word: 0,
-            macros: Vec::new(),
             ends_as_shown: false,
+            last_mapped_key: None,
+            word: Word::default(),
+            raw_keys: Vec::with_capacity(MAX_WORD_LETTERS),
+            preedit: String::with_capacity(MAX_WORD_LETTERS * 3 + BOUNDARY_ROOM),
+            previous_word_keys: Vec::with_capacity(MAX_WORD_LETTERS),
+            committed: String::with_capacity(MAX_WORD_LETTERS * 3 + BOUNDARY_ROOM),
+            previous_word_len: 0,
+            previous_word_after_symbol: false,
+            macros: Vec::new(),
             trial: None,
         }
+    }
+
+    #[inline]
+    fn set_guard(&mut self, bit: u8, on: bool) {
+        if on {
+            self.fast_guard |= bit;
+        } else {
+            self.fast_guard &= !bit;
+        }
+    }
+
+    #[inline]
+    fn is_frozen(&self) -> bool {
+        self.fast_guard & GUARD_FROZEN != 0
     }
 
     pub fn set_config(&mut self, config: Config) {
@@ -194,31 +231,36 @@ impl Engine {
         !self.word.letters.is_empty()
     }
 
+    #[inline]
     pub fn reset(&mut self) {
         self.word.clear();
         self.raw_keys.clear();
         self.preedit.clear();
-        self.frozen = false;
+        self.fast_guard = 0;
         self.transformed = false;
         self.key_undone = false;
-        self.tone_undo_key_index = None;
+        self.tone_undo_key_index = NO_TONE_UNDO;
         self.undo_apart = false;
-        self.escape_pending = false;
         self.last_mapped_key = None;
         self.after_symbol = false;
         self.escaped = false;
-        self.replay_pending = false;
         self.boundaries_after_previous_word = 0;
         self.ends_as_shown = false;
     }
 
     /// Returns the composing word and clears it.
     pub fn commit(&mut self) -> String {
+        self.commit_ref().to_owned()
+    }
+
+    /// Borrowed zero-allocation counterpart of `commit`.
+    pub fn commit_ref(&mut self) -> &str {
         if !self.is_composing() {
             self.reset();
-            return String::new();
+            return "";
         }
-        self.finish_word()
+        self.build_committed_word(false);
+        &self.committed
     }
 
     /// Adds a text shortcut, used when `macro_enabled` and the word ends.
@@ -242,21 +284,22 @@ impl Engine {
             return KeyResult::PassThrough;
         };
         let shows_all_typed_keys = self.preedit.chars().eq(self.raw_keys.iter().copied());
-        let shows_typed_keys =
-            (self.frozen || self.replay_pending) && !self.escaped && shows_all_typed_keys;
+        let shows_typed_keys = (self.fast_guard & (GUARD_FROZEN | GUARD_REPLAY) != 0)
+            && !self.escaped
+            && shows_all_typed_keys;
         let keys_can_be_typed_again =
             !self.escaped && !shows_all_typed_keys && self.raw_keys.len() <= MAX_WORD_LETTERS;
         let (typed_keys, typed_count) = copy_keys(&self.raw_keys);
         let showed_doubled_key_word = self.shows_doubled_key_word();
         let deletes_tone_carrier =
             self.word.tone_position(self.config.tone_style) == Some(last_index);
-        self.word.letters.pop();
+        self.word.pop();
         if deletes_tone_carrier {
-            self.word.tone = 0;
+            self.word.set_tone(0);
         }
         self.last_mapped_key = None;
-        self.escape_pending = false;
-        self.tone_undo_key_index = None;
+        self.fast_guard &= !(GUARD_MAPPED | GUARD_ESCAPE);
+        self.tone_undo_key_index = NO_TONE_UNDO;
         self.undo_apart = false;
         if self.word.letters.is_empty() {
             self.reset();
@@ -267,8 +310,9 @@ impl Engine {
         // What is left is what the user sees; it becomes the text to restore.
         self.raw_keys.clear();
         self.raw_keys.extend(self.preedit.chars());
-        self.frozen = self.validity() == Validity::Invalid;
-        self.replay_pending = shows_typed_keys;
+        let frozen = self.validity() == Validity::Invalid;
+        self.set_guard(GUARD_FROZEN, frozen);
+        self.set_guard(GUARD_REPLAY, shows_typed_keys);
         if keys_can_be_typed_again && let Some(keys_before_last) = typed_count.checked_sub(1) {
             self.keep_typed_keys_that_show_the_same(&typed_keys[..keys_before_last]);
         }
@@ -296,58 +340,123 @@ impl Engine {
     }
 
     pub fn process_key(&mut self, key: char) -> KeyResult {
-        if self.replay_pending {
-            self.replay_pending = false;
-            if self.key_edits_word(key) {
-                self.replay_raw_keys();
+        match self.process_key_ref(key) {
+            KeyResultRef::Composing => KeyResult::Composing,
+            KeyResultRef::Commit(text) => KeyResult::Commit(text.to_owned()),
+            KeyResultRef::PassThrough => KeyResult::PassThrough,
+        }
+    }
+
+    /// Borrowed zero-allocation counterpart of `process_key`.
+    pub fn process_key_ref(&mut self, key: char) -> KeyResultRef<'_> {
+        let mut previously_mapped = None;
+        if self.fast_guard != 0 {
+            if self.fast_guard == GUARD_FROZEN {
+                if self.word.letters.len() >= MAX_WORD_LETTERS || !is_letter(key) {
+                    return self.finish_with_boundary_ref(key);
+                }
+                if !self.key_undone && self.word.tone == 0 {
+                    self.word.push_frozen(Letter::plain(key));
+                    self.raw_keys.push(key);
+                    self.ends_as_shown = false;
+                    self.preedit.push(key);
+                    return KeyResultRef::Composing;
+                }
+                return self.append_literal_ref(key);
             }
-        }
-        let previously_mapped = self.last_mapped_key.take();
-        if self.word.letters.len() >= MAX_WORD_LETTERS {
-            return self.finish_with_boundary(key);
-        }
-        if self.escape_pending {
-            self.escape_pending = false;
-            return self.append_literal(key);
-        }
-        if self.frozen {
-            if !key.is_alphabetic() {
-                return self.finish_with_boundary(key);
+            if self.fast_guard & GUARD_REPLAY != 0 {
+                self.fast_guard &= !GUARD_REPLAY;
+                if self.key_edits_word(key) {
+                    self.replay_raw_keys();
+                }
             }
-            return self.append_literal(key);
+            if self.fast_guard & GUARD_MAPPED != 0 {
+                self.fast_guard &= !GUARD_MAPPED;
+                previously_mapped = self.last_mapped_key.take();
+            }
+            if self.word.letters.len() >= MAX_WORD_LETTERS {
+                return self.finish_with_boundary_ref(key);
+            }
+            if self.fast_guard & GUARD_ESCAPE != 0 {
+                self.fast_guard &= !GUARD_ESCAPE;
+                return self.append_literal_ref(key);
+            }
+            if self.is_frozen() {
+                if !is_letter(key) {
+                    return self.finish_with_boundary_ref(key);
+                }
+                return self.append_literal_ref(key);
+            }
+        } else if self.word.letters.len() >= MAX_WORD_LETTERS {
+            return self.finish_with_boundary_ref(key);
         }
         let action = action_for(self.config.input_method, key);
-        if action == Action::Escape {
-            return self.start_escape(key);
-        }
-        let consumed = self.apply_action(action, key, previously_mapped);
-        if !consumed {
-            if !key.is_alphabetic() {
-                return self.finish_with_boundary(key);
+        match action {
+            Action::Boundary => return self.finish_with_boundary_ref(key),
+            Action::PlainLetter => {
+                self.word.push(Letter::plain(key));
+                self.raw_keys.push(key);
+                self.ends_as_shown = false;
+                self.after_plain_push(key);
+                return KeyResultRef::Composing;
             }
-            self.word.letters.push(Letter::plain(key));
+            Action::Escape => return self.start_escape_ref(key),
+            _ => {}
+        }
+        let consumed = if self.word.letters.is_empty()
+            && !matches!(action, Action::TelexW | Action::MapLetter { .. })
+        {
+            false
+        } else if let Action::Tone(tone) = action
+            && tone != 0
+            && self.word.tone != tone
+        {
+            if self.try_apply_new_tone(tone) {
+                self.transformed = true;
+                self.raw_keys.push(key);
+                self.ends_as_shown = false;
+                self.refresh_preedit();
+                return KeyResultRef::Composing;
+            }
+            false
+        } else {
+            self.apply_action(action, key, previously_mapped)
+        };
+        if !consumed {
+            if !is_letter(key) {
+                return self.finish_with_boundary_ref(key);
+            }
+            self.word.push(Letter::plain(key));
+            self.raw_keys.push(key);
+            self.ends_as_shown = false;
+            self.after_plain_push(key);
+            return KeyResultRef::Composing;
         }
         self.raw_keys.push(key);
         self.ends_as_shown = false;
         self.after_change();
-        KeyResult::Composing
+        KeyResultRef::Composing
     }
 
-    fn start_escape(&mut self, key: char) -> KeyResult {
+    #[cold]
+    fn start_escape_ref(&mut self, key: char) -> KeyResultRef<'_> {
         if !self.is_composing() {
-            return self.finish_with_boundary(key);
+            return self.finish_with_boundary_ref(key);
         }
-        self.escape_pending = true;
+        self.fast_guard |= GUARD_ESCAPE;
         self.escaped = true;
-        KeyResult::Composing
+        KeyResultRef::Composing
     }
 
     /// A letter, or a key the input method turns into a mark or tone; not a boundary.
     fn key_edits_word(&self, key: char) -> bool {
-        let action = action_for(self.config.input_method, key);
-        key.is_alphabetic() || !matches!(action, Action::None | Action::Escape)
+        !matches!(
+            action_for(self.config.input_method, key),
+            Action::Boundary | Action::Escape
+        )
     }
 
+    #[cold]
     fn replay_raw_keys(&mut self) {
         let (keys, count) = copy_keys(&self.raw_keys);
         let after_symbol = self.after_symbol;
@@ -379,11 +488,11 @@ impl Engine {
             if !self.is_composing() && !self.key_edits_word(key) {
                 return false;
             }
-            return self.process_key(key) == KeyResult::Composing;
+            return matches!(self.process_key_ref(key), KeyResultRef::Composing);
         };
-        self.word.letters.push(letter);
+        self.word.push(letter);
         if tone != 0 {
-            self.word.tone = tone;
+            self.word.set_tone(tone);
         }
         self.raw_keys.push(key);
         self.transformed |= letter.mark != Mark::None || tone != 0;
@@ -401,14 +510,16 @@ impl Engine {
     }
 
     /// Makes the previous word the composing word again, exactly as it was shown.
+    #[cold]
     fn resume_previous_word(&mut self) {
         let (keys, count) = copy_keys(&self.previous_word_keys);
         let keys = &keys[..count];
+        let expected_text = self.committed[..self.previous_word_len].to_owned();
         let replayed = self.replay_keys(keys, self.previous_word_after_symbol);
-        if replayed && self.preedit == self.previous_word_text {
+        if replayed && self.preedit == expected_text {
             return;
         }
-        if self.previous_word_text.chars().eq(keys.iter().copied()) {
+        if expected_text.chars().eq(keys.iter().copied()) {
             // Given back as typed when it was finished ("coffee"): show it as typed, and let
             // the next key that edits it rebuild it from the keys.
             self.show_keys_as_typed(keys);
@@ -423,37 +534,30 @@ impl Engine {
         self.reset();
         self.after_symbol = after_symbol;
         self.raw_keys.extend_from_slice(keys);
-        self.word
-            .letters
-            .extend(keys.iter().map(|&key| Letter::plain(key)));
-        self.refresh_preedit();
-        self.frozen = self.validity() == Validity::Invalid;
-        self.replay_pending = true;
-    }
-
-    /// Keeps the word being finished so a backspace over its boundary can pick it back up.
-    /// Called before `finish_word`, which clears the keys; the text is added after.
-    fn remember_keys_of_finishing_word(&mut self) -> bool {
-        let can_rebuild = !self.escaped && self.raw_keys.len() <= MAX_WORD_LETTERS;
-        self.previous_word_keys.clear();
-        if can_rebuild {
-            self.previous_word_keys.extend_from_slice(&self.raw_keys);
-            self.previous_word_after_symbol = self.after_symbol;
+        for &key in keys {
+            self.word.push(Letter::plain(key));
         }
-        can_rebuild
-    }
-
-    fn append_literal(&mut self, key: char) -> KeyResult {
-        self.word.letters.push(Letter::plain(key));
-        self.raw_keys.push(key);
-        self.frozen = true;
-        self.ends_as_shown = false;
-        self.restore_if_doubled_key_word();
         self.refresh_preedit();
-        KeyResult::Composing
+        let frozen = self.validity() == Validity::Invalid;
+        self.set_guard(GUARD_FROZEN, frozen);
+        self.fast_guard |= GUARD_REPLAY;
     }
 
-    fn finish_with_boundary(&mut self, key: char) -> KeyResult {
+    fn append_literal_ref(&mut self, key: char) -> KeyResultRef<'_> {
+        self.word.push(Letter::plain(key));
+        self.raw_keys.push(key);
+        self.fast_guard |= GUARD_FROZEN;
+        self.ends_as_shown = false;
+        let restored = self.key_undone && self.restore_if_doubled_key_word();
+        if !restored && self.word.tone == 0 {
+            self.preedit.push(key);
+        } else {
+            self.refresh_preedit();
+        }
+        KeyResultRef::Composing
+    }
+
+    fn finish_with_boundary_ref(&mut self, key: char) -> KeyResultRef<'_> {
         if !self.is_composing() {
             let boundaries = self.boundaries_after_previous_word;
             self.reset();
@@ -461,37 +565,48 @@ impl Engine {
             if boundaries > 0 && boundaries < MAX_BOUNDARIES_AFTER_WORD {
                 self.boundaries_after_previous_word = boundaries + 1;
             }
-            return KeyResult::PassThrough;
+            return KeyResultRef::PassThrough;
         }
-        let remembered = self.remember_keys_of_finishing_word();
-        let mut text = self.finish_word();
-        if remembered {
-            self.previous_word_text.clear();
-            self.previous_word_text.push_str(&text);
+        let can_rebuild = !self.escaped && self.raw_keys.len() <= MAX_WORD_LETTERS;
+        let saved_after_symbol = self.after_symbol;
+        self.build_committed_word(can_rebuild);
+        let word_len = self.committed.len();
+        self.committed.push(key);
+        if can_rebuild {
+            self.previous_word_after_symbol = saved_after_symbol;
+            self.previous_word_len = word_len;
             self.boundaries_after_previous_word = 1;
+        } else {
+            self.previous_word_keys.clear();
+            self.previous_word_len = 0;
         }
-        text.push(key);
         self.after_symbol = !key.is_whitespace();
-        KeyResult::Commit(text)
+        KeyResultRef::Commit(&self.committed)
     }
 
-    fn finish_word(&mut self) -> String {
-        // Room for the boundary key the caller appends, so the text is allocated once.
-        let mut text = String::with_capacity(self.preedit.len() + BOUNDARY_ROOM);
-        let gives_back_typed_keys = !self.ends_as_shown
+    /// Populates `self.committed` with the finished word (swapping `preedit` in place without
+    /// copying on the common path) and resets the composing state.
+    #[inline]
+    fn build_committed_word(&mut self, save_keys: bool) {
+        let gives_back_typed_keys = self.transformed
+            && !self.ends_as_shown
             && (self.should_restore_unfinished_word() || self.should_give_back_english_word());
         if gives_back_typed_keys {
-            text.extend(self.raw_keys.iter());
+            self.committed.clear();
+            self.committed.extend(self.raw_keys.iter());
         } else {
-            text.push_str(&self.preedit);
+            std::mem::swap(&mut self.preedit, &mut self.committed);
         }
         if self.config.macro_enabled
-            && let Some(expanded) = self.expand_macro(&text)
+            && let Some(expanded) = self.expand_macro(&self.committed)
         {
-            text = expanded;
+            self.committed.clear();
+            self.committed.push_str(&expanded);
+        }
+        if save_keys {
+            std::mem::swap(&mut self.raw_keys, &mut self.previous_word_keys);
         }
         self.reset();
-        text
     }
 
     /// A word that carries marks but stops short of a Vietnamese word, like
@@ -504,6 +619,7 @@ impl Engine {
             && self.word.analyze() != Validity::Valid
     }
 
+    #[cold]
     fn expand_macro(&self, typed: &str) -> Option<String> {
         let lowercase = typed.to_lowercase();
         let (_, replacement) = self
@@ -539,12 +655,18 @@ impl Engine {
 
     fn drop_tone_without_vowels(&mut self) {
         if self.word.tone != 0 && !self.word.has_vowels() {
-            self.word.tone = 0;
+            self.word.set_tone(0);
         }
     }
 
     /// ưo and uơ followed by a final consonant, or by i or u, are always ươ.
-    fn complete_horn_pair(&mut self) {
+    /// Returns true if a mark was modified.
+    fn complete_horn_pair(&mut self) -> bool {
+        if self.word.mark_bits & MARK_BIT_HOOK == 0
+            || self.word.vowel_bits & (VOWEL_BIT_U | VOWEL_BIT_O) != (VOWEL_BIT_U | VOWEL_BIT_O)
+        {
+            return false;
+        }
         let layout = self.word.layout();
         let has_final = layout.vowel_end < self.word.letters.len();
         let glide_follows = layout.vowel_len() == 3
@@ -555,14 +677,38 @@ impl Engine {
             _ => false,
         };
         if !completes {
+            return false;
+        }
+        let first = self.word.letters[layout.vowel_start];
+        let second = self.word.letters[layout.vowel_start + 1];
+        let is_u_o = first.base == 'u' && second.base == 'o';
+        let one_horned = (first.mark == Mark::Hook) != (second.mark == Mark::Hook);
+        if is_u_o && one_horned && second.mark != Mark::Roof {
+            self.word.set_horn_pair(layout.vowel_start);
+            return true;
+        }
+        false
+    }
+
+    fn after_plain_push(&mut self, key: char) {
+        if !self.transformed {
+            if self.config.spell_check && self.word.analyze() == Validity::Invalid {
+                self.fast_guard |= GUARD_FROZEN;
+            }
+            self.preedit.push(key);
             return;
         }
-        let pair = &mut self.word.letters[layout.vowel_start..layout.vowel_start + 2];
-        let is_u_o = pair[0].base == 'u' && pair[1].base == 'o';
-        let one_horned = (pair[0].mark == Mark::Hook) != (pair[1].mark == Mark::Hook);
-        if is_u_o && one_horned && pair[1].mark != Mark::Roof {
-            pair[0].mark = Mark::Hook;
-            pair[1].mark = Mark::Hook;
+        let horn_changed = self.complete_horn_pair();
+        self.drop_tone_without_vowels();
+        let restored = if self.config.spell_check {
+            self.freeze_or_restore_if_needed()
+        } else {
+            false
+        };
+        if !horn_changed && !restored && self.word.tone == 0 {
+            self.preedit.push(key);
+        } else {
+            self.refresh_preedit();
         }
     }
 
@@ -575,16 +721,22 @@ impl Engine {
         self.refresh_preedit();
     }
 
-    fn freeze_or_restore_if_needed(&mut self) {
-        if self.restore_if_doubled_key_word() {
-            self.frozen = true;
-            return;
+    fn freeze_or_restore_if_needed(&mut self) -> bool {
+        if self.key_undone && self.restore_if_doubled_key_word() {
+            self.fast_guard |= GUARD_FROZEN;
+            return true;
         }
         if self.word.analyze() == Validity::Invalid {
-            if self.config.restore_invalid_word && self.word.has_marks() {
+            let restored = if self.config.restore_invalid_word && self.word.has_marks() {
                 self.restore_typed_keys();
-            }
-            self.frozen = true;
+                true
+            } else {
+                false
+            };
+            self.fast_guard |= GUARD_FROZEN;
+            restored
+        } else {
+            false
         }
     }
 
@@ -609,6 +761,7 @@ impl Engine {
 
     /// "pass" shows "pas" while typing (the second s undoes the tone); when the word ends
     /// and its keys are on the English list, they are given back as typed.
+    #[cold]
     fn should_give_back_english_word(&self) -> bool {
         self.config.restore_invalid_word
             && self.config.spell_check
@@ -630,9 +783,10 @@ impl Engine {
     /// A letter typed after a doubled tone key, other than another tone key: "ss" then "a"
     /// is a foreign word, while "asss" and "assf" keep undoing and toning as before.
     fn letter_follows_doubled_tone_key(&self) -> bool {
-        let Some(undo_index) = self.tone_undo_key_index else {
+        if self.tone_undo_key_index == NO_TONE_UNDO {
             return false;
-        };
+        }
+        let undo_index = usize::from(self.tone_undo_key_index);
         let Some(&last_key) = self.raw_keys.last() else {
             return false;
         };
@@ -644,12 +798,31 @@ impl Engine {
         typed_after_undo && last_key.is_alphabetic() && !is_tone_key
     }
 
+    #[cold]
     fn restore_typed_keys(&mut self) {
-        self.word.letters.clear();
-        self.word
-            .letters
-            .extend(self.raw_keys.iter().map(|&key| Letter::plain(key)));
-        self.word.tone = 0;
+        self.word.clear();
+        for &key in &self.raw_keys {
+            self.word.push(Letter::plain(key));
+        }
+    }
+
+    /// Applies a new non-zero tone directly when valid, avoiding `after_change` rescans.
+    #[inline]
+    fn try_apply_new_tone(&mut self, tone: u8) -> bool {
+        if !self.word.has_vowels() {
+            return false;
+        }
+        if self.config.spell_check {
+            let validity = self.word.analyze();
+            if validity == Validity::Invalid
+                || (!self.config.free_tone_placement && validity == Validity::Incomplete)
+                || (matches!(tone, 2..=4) && self.word.ends_with_stop_final())
+            {
+                return false;
+            }
+        }
+        self.word.tone = tone;
+        true
     }
 
     fn apply_action(&mut self, action: Action, key: char, previously_mapped: Option<char>) -> bool {
@@ -660,9 +833,9 @@ impl Engine {
             Action::Stroke => self.apply_stroke(key),
             Action::TelexW => self.apply_telex_w(key, previously_mapped),
             Action::MapLetter { base, upper } => {
-                self.apply_mapped_letter(key, base, upper, previously_mapped)
+                self.apply_mapped_letter(key, base as char, upper, previously_mapped)
             }
-            Action::Escape | Action::None => false,
+            Action::Escape | Action::PlainLetter | Action::Boundary => false,
         };
         self.transformed |= consumed;
         consumed
@@ -676,7 +849,7 @@ impl Engine {
             .last()
             .is_some_and(|previous| previous.to_lowercase().eq(key.to_lowercase()));
         self.undo_apart |= !follows_same_key;
-        self.word.letters.push(Letter::plain(key));
+        self.word.push(Letter::plain(key));
     }
 
     fn apply_tone(&mut self, tone: u8, key: char) -> bool {
@@ -685,12 +858,13 @@ impl Engine {
         }
         if tone == 0 {
             let had_tone = self.word.tone != 0;
-            self.word.tone = 0;
+            self.word.set_tone(0);
             if had_tone {
                 // Like a doubled tone key: a letter after it means the z was a letter of a
                 // foreign word ("arizona", "isuzu").
                 self.key_undone = true;
-                self.tone_undo_key_index = Some(self.raw_keys.len());
+                self.tone_undo_key_index =
+                    self.raw_keys.len().min(usize::from(NO_TONE_UNDO - 1)) as u8;
             }
             return had_tone;
         }
@@ -699,18 +873,19 @@ impl Engine {
             return false;
         }
         if self.word.tone == tone {
-            self.word.tone = 0;
+            self.word.set_tone(0);
             // As in Unikey, the doubled key stays one letter whatever follows: "tassk" is
             // "task". Only words on the English list come back with both ("lesson").
             self.undo_with_literal(key);
             return true;
         }
-        let previous_tone = self.word.tone;
-        self.word.tone = tone;
-        if self.validity() == Validity::Invalid {
-            self.word.tone = previous_tone;
+        if self.config.spell_check && matches!(tone, 2..=4) && self.word.ends_with_stop_final() {
             return false;
         }
+        if self.validity() == Validity::Invalid {
+            return false;
+        }
+        self.word.tone = tone;
         true
     }
 
@@ -719,10 +894,19 @@ impl Engine {
         self.config.free_tone_placement || index + 1 == self.word.letters.len()
     }
 
-    fn apply_roof(&mut self, target: Option<char>, key: char) -> bool {
+    fn apply_roof(&mut self, target: u8, key: char) -> bool {
+        let wanted_bits = match target {
+            b'a' => VOWEL_BIT_A,
+            b'e' => VOWEL_BIT_E,
+            b'o' => VOWEL_BIT_O,
+            _ => VOWEL_BIT_A | VOWEL_BIT_E | VOWEL_BIT_O,
+        };
+        if self.word.vowel_bits & wanted_bits == 0 {
+            return false;
+        }
         let layout = self.word.layout();
         let wanted = |letter: Letter| {
-            matches!(letter.base, 'a' | 'e' | 'o') && target.is_none_or(|base| base == letter.base)
+            matches!(letter.base, 'a' | 'e' | 'o') && (target == 0 || target as char == letter.base)
         };
         for index in layout.vowel_start..layout.vowel_end {
             let letter = self.word.letters[index];
@@ -737,7 +921,7 @@ impl Engine {
         for index in layout.vowel_start..layout.vowel_end {
             let letter = self.word.letters[index];
             if wanted(letter) && letter.mark == Mark::Roof {
-                self.word.letters[index].mark = Mark::None;
+                self.word.set_mark(index, Mark::None);
                 self.undo_with_literal(key);
                 return true;
             }
@@ -752,25 +936,33 @@ impl Engine {
             .checked_sub(1)
             .filter(|&previous| previous >= vowel_start);
         let saved_previous = previous_index.map(|previous| self.word.letters[previous]);
-        self.word.letters[index].mark = Mark::Roof;
+        self.word.set_mark(index, Mark::Roof);
         if let Some(previous) = previous_index {
             let horned_u = self.word.letters[previous].base == 'u'
                 && self.word.letters[previous].mark == Mark::Hook;
             if saved_letter.base == 'o' && horned_u {
-                self.word.letters[previous].mark = Mark::None;
+                self.word.set_mark(previous, Mark::None);
             }
         }
         if self.validity() != Validity::Invalid {
             return true;
         }
-        self.word.letters[index] = saved_letter;
+        self.word.restore_letter(index, saved_letter);
         if let (Some(previous), Some(letter)) = (previous_index, saved_previous) {
-            self.word.letters[previous] = letter;
+            self.word.restore_letter(previous, letter);
         }
         false
     }
 
     fn apply_hook(&mut self, kind: HookKind, key: char) -> bool {
+        let wanted_bits = match kind {
+            HookKind::All => VOWEL_BIT_A | VOWEL_BIT_O | VOWEL_BIT_U,
+            HookKind::HornOnly => VOWEL_BIT_O | VOWEL_BIT_U,
+            HookKind::BreveOnly => VOWEL_BIT_A,
+        };
+        if self.word.vowel_bits & wanted_bits == 0 {
+            return false;
+        }
         let layout = self.word.layout();
         if kind != HookKind::BreveOnly
             && self.is_u_o_pair(layout)
@@ -788,16 +980,16 @@ impl Engine {
             if !takes_hook(letter) || letter.mark == Mark::Hook || !self.may_mark(index) {
                 continue;
             }
-            self.word.letters[index].mark = Mark::Hook;
+            self.word.set_mark(index, Mark::Hook);
             if self.validity() != Validity::Invalid {
                 return true;
             }
-            self.word.letters[index] = letter;
+            self.word.restore_letter(index, letter);
         }
         for index in layout.vowel_start..layout.vowel_end {
             let letter = self.word.letters[index];
             if takes_hook(letter) && letter.mark == Mark::Hook {
-                self.word.letters[index].mark = Mark::None;
+                self.word.set_mark(index, Mark::None);
                 self.undo_with_literal(key);
                 return true;
             }
@@ -824,8 +1016,8 @@ impl Engine {
         ];
         let horned = [saved[0].mark == Mark::Hook, saved[1].mark == Mark::Hook];
         if horned == [true, true] {
-            self.word.letters[first_index].mark = Mark::None;
-            self.word.letters[first_index + 1].mark = Mark::None;
+            self.word.set_mark(first_index, Mark::None);
+            self.word.set_mark(first_index + 1, Mark::None);
             self.undo_with_literal(key);
             return true;
         }
@@ -836,15 +1028,15 @@ impl Engine {
             && layout.vowel_end == self.word.letters.len()
             && self.has_initial_th(layout)
             && horned == [false, false];
-        self.word.letters[first_index + 1].mark = Mark::Hook;
+        self.word.set_mark(first_index + 1, Mark::Hook);
         if !horn_on_o_only {
-            self.word.letters[first_index].mark = Mark::Hook;
+            self.word.set_mark(first_index, Mark::Hook);
         }
         if self.validity() != Validity::Invalid {
             return true;
         }
-        self.word.letters[first_index] = saved[0];
-        self.word.letters[first_index + 1] = saved[1];
+        self.word.restore_letter(first_index, saved[0]);
+        self.word.restore_letter(first_index + 1, saved[1]);
         false
     }
 
@@ -859,12 +1051,12 @@ impl Engine {
         };
         let is_lone_initial_d = first.base == 'd'
             && matches!(first.mark, Mark::None | Mark::Stroke)
-            && self.word.layout().vowel_start == 1;
+            && (self.word.letters.len() == 1 || self.word.letters[1].is_vowel());
         if !is_lone_initial_d {
             return false;
         }
         if first.mark == Mark::Stroke {
-            self.word.letters[0].mark = Mark::None;
+            self.word.set_mark(0, Mark::None);
             // A late d undoes đ from anywhere in the word ("ddad" gives "dad"), so it is not
             // a sign of a foreign word the way a far-off tone or roof key is.
             let undo_apart_before = self.undo_apart;
@@ -875,7 +1067,7 @@ impl Engine {
         if !self.config.free_tone_placement && self.word.letters.len() != 1 {
             return false;
         }
-        self.word.letters[0].mark = Mark::Stroke;
+        self.word.set_initial_stroke();
         true
     }
 
@@ -920,18 +1112,19 @@ impl Engine {
         if !same_key || last.base != base || last.mark != Mark::Hook {
             return false;
         }
-        self.word.letters.pop();
+        self.word.pop();
         self.undo_with_literal(key);
         true
     }
 
     fn push_mapped_letter(&mut self, key: char, base: char, upper: bool) -> bool {
-        self.word.letters.push(Letter::new(base, Mark::Hook, upper));
+        self.word.push(Letter::new(base, Mark::Hook, upper));
         if self.validity() == Validity::Invalid {
-            self.word.letters.pop();
+            self.word.pop();
             return false;
         }
         self.last_mapped_key = key.to_lowercase().next();
+        self.set_guard(GUARD_MAPPED, self.last_mapped_key.is_some());
         true
     }
 }
