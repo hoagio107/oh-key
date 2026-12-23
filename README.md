@@ -204,7 +204,7 @@ GPL-3.0-or-later. See [LICENSE](LICENSE). Parts follow the behaviour of Unikey, 
 <br>
 
 <p align="center">
-  <sub>Made by CodePawl, a 3D research company in Vietnam.</sub>
+  <sub>Made by CodePawl, a small AI engineering lab in Vietnam.</sub>
   <br>
   <sub>
     <a href="https://codepawl.com">Website</a> |
