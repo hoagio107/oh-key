@@ -681,6 +681,92 @@ fn long_runs_are_committed_instead_of_growing() {
     assert_eq!(visible.len(), 500);
 }
 
+#[test]
+fn mark_keys_do_not_oscillate_between_roof_and_hook() {
+    check(
+        "telex mark oscillation",
+        telex(),
+        &[
+            ("WOWO", "WOWO"),
+            ("WOWOW", "WOWOW"),
+            ("WOWOWO", "WOWOWO"),
+            ("WOWOWOW", "WOWOWOW"),
+            ("WOWOW ", "WOWOW "),
+            ("wowow ", "wowow "),
+            ("OWO", "OWO"),
+            ("OWOW", "OWOW"),
+            ("owowow ", "owowow "),
+            ("AWA", "AWA"),
+            ("AWAW", "AWAW"),
+            ("awawaw ", "awawaw "),
+            ("away ", "away "),
+            ("woof ", "woof "),
+            ("woow ", "woow "),
+            ("oow", "oow"),
+            ("oowow", "oowow"),
+            ("aaw", "aaw"),
+            ("aawaw", "aawaw"),
+            ("uowo", "uowo"),
+            ("uowow", "uowow"),
+            ("uoow", "uoow"),
+            ("uoowo", "uoowo"),
+        ],
+    );
+    check(
+        "legitimate vietnamese uo/uo forms",
+        telex(),
+        &[
+            ("wowcs ", "ước "),
+            ("wowng ", "ương "),
+            ("nguwowif ", "người "),
+            ("nguoiwf ", "người "),
+            ("thuoww", "thươ"),
+            ("uow", "ươ"),
+            ("uoww", "uow"),
+            ("quoocs ", "quốc "),
+        ],
+    );
+    check(
+        "vni mark oscillation",
+        vni(),
+        &[
+            ("o67", "ô7"),
+            ("o6767", "ô767"),
+            ("a68", "â8"),
+            ("a6868", "â868"),
+            ("uo76", "ươ6"),
+            ("uo767", "ươ67"),
+            ("uo67", "uô7"),
+        ],
+    );
+    check(
+        "viqr mark oscillation",
+        viqr(),
+        &[
+            ("o^+", "ô+"),
+            ("o^+^+", "ô+^+"),
+            ("a^(", "â("),
+            ("a^(^(", "â(^("),
+        ],
+    );
+    let no_spell_check = Config {
+        spell_check: false,
+        ..telex()
+    };
+    assert_eq!(typed(no_spell_check, "uoow"), "uôư");
+    assert_eq!(
+        typed(
+            Config {
+                spell_check: false,
+                ..simple_telex()
+            },
+            "uoow"
+        ),
+        "uôw"
+    );
+    assert!(typed(no_spell_check, "WOWOW").chars().count() > 2);
+}
+
 /// Tone tables written by hand, independent of the engine.
 const TONED: &[(char, &str)] = &[
     ('a', "áàảãạ"),

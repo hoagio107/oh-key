@@ -911,9 +911,9 @@ impl Engine {
         for index in layout.vowel_start..layout.vowel_end {
             let letter = self.word.letters[index];
             if wanted(letter)
-                && letter.mark != Mark::Roof
+                && letter.mark == Mark::None
                 && self.may_mark(index)
-                && self.try_add_roof(index, layout.vowel_start)
+                && self.try_add_roof(index)
             {
                 return true;
             }
@@ -929,28 +929,14 @@ impl Engine {
         false
     }
 
-    /// Puts a circumflex on the letter at `index`; ưô becomes uô.
-    fn try_add_roof(&mut self, index: usize, vowel_start: usize) -> bool {
+    /// Puts a circumflex on the unmarked letter at `index`.
+    fn try_add_roof(&mut self, index: usize) -> bool {
         let saved_letter = self.word.letters[index];
-        let previous_index = index
-            .checked_sub(1)
-            .filter(|&previous| previous >= vowel_start);
-        let saved_previous = previous_index.map(|previous| self.word.letters[previous]);
         self.word.set_mark(index, Mark::Roof);
-        if let Some(previous) = previous_index {
-            let horned_u = self.word.letters[previous].base == 'u'
-                && self.word.letters[previous].mark == Mark::Hook;
-            if saved_letter.base == 'o' && horned_u {
-                self.word.set_mark(previous, Mark::None);
-            }
-        }
         if self.validity() != Validity::Invalid {
             return true;
         }
         self.word.restore_letter(index, saved_letter);
-        if let (Some(previous), Some(letter)) = (previous_index, saved_previous) {
-            self.word.restore_letter(previous, letter);
-        }
         false
     }
 
@@ -964,11 +950,8 @@ impl Engine {
             return false;
         }
         let layout = self.word.layout();
-        if kind != HookKind::BreveOnly
-            && self.is_u_o_pair(layout)
-            && self.apply_hook_to_u_o(layout, key)
-        {
-            return true;
+        if kind != HookKind::BreveOnly && self.is_u_o_pair(layout) {
+            return self.apply_hook_to_u_o(layout, key);
         }
         let takes_hook = |letter: Letter| match kind {
             HookKind::All => matches!(letter.base, 'a' | 'o' | 'u'),
@@ -977,7 +960,7 @@ impl Engine {
         } && letter.is_vowel();
         for index in layout.vowel_start..layout.vowel_end {
             let letter = self.word.letters[index];
-            if !takes_hook(letter) || letter.mark == Mark::Hook || !self.may_mark(index) {
+            if !takes_hook(letter) || letter.mark != Mark::None || !self.may_mark(index) {
                 continue;
             }
             self.word.set_mark(index, Mark::Hook);
@@ -1007,13 +990,16 @@ impl Engine {
     }
 
     /// The u-o pair takes its horn on both letters (ươ), or on the o alone in
-    /// "thuơ"; a second press removes both.
+    /// "thuơ"; a second press removes both. An existing circumflex (uô) is left alone.
     fn apply_hook_to_u_o(&mut self, layout: word::Layout, key: char) -> bool {
         let first_index = layout.vowel_start;
         let saved = [
             self.word.letters[first_index],
             self.word.letters[first_index + 1],
         ];
+        if saved[0].mark == Mark::Roof || saved[1].mark == Mark::Roof {
+            return false;
+        }
         let horned = [saved[0].mark == Mark::Hook, saved[1].mark == Mark::Hook];
         if horned == [true, true] {
             self.word.set_mark(first_index, Mark::None);
