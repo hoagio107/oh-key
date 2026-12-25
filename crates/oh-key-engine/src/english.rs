@@ -12,8 +12,10 @@ pub(crate) const DOUBLED_KEY_WORDS: &[&str] = &[
     "accessory",
     "address",
     "addresses",
+    "affair",
     "affect",
     "affiliate",
+    "affirm",
     "afford",
     "arrange",
     "array",
@@ -48,6 +50,8 @@ pub(crate) const DOUBLED_KEY_WORDS: &[&str] = &[
     "assume",
     "assuming",
     "assurance",
+    "assure",
+    "baffle",
     "barrack",
     "barrel",
     "barricade",
@@ -68,6 +72,7 @@ pub(crate) const DOUBLED_KEY_WORDS: &[&str] = &[
     "buffalo",
     "buffer",
     "burrito",
+    "burrow",
     "business",
     "carriage",
     "carrier",
@@ -75,6 +80,7 @@ pub(crate) const DOUBLED_KEY_WORDS: &[&str] = &[
     "carrot",
     "carry",
     "carrying",
+    "cassette",
     "chassis",
     "cherry",
     "chess",
@@ -99,6 +105,7 @@ pub(crate) const DOUBLED_KEY_WORDS: &[&str] = &[
     "currency",
     "current",
     "currently",
+    "curry",
     "cutoff",
     "daddy",
     "depression",
@@ -242,6 +249,8 @@ pub(crate) const DOUBLED_KEY_WORDS: &[&str] = &[
     "puff",
     "puffin",
     "purr",
+    "quarrel",
+    "raffle",
     "recurrent",
     "riff",
     "ruffle",
@@ -271,6 +280,7 @@ pub(crate) const DOUBLED_KEY_WORDS: &[&str] = &[
     "successor",
     "suffer",
     "sufficient",
+    "suffix",
     "surrender",
     "surround",
     "tariff",
@@ -291,6 +301,7 @@ pub(crate) const DOUBLED_KEY_WORDS: &[&str] = &[
     "torrential",
     "toss",
     "traffic",
+    "truffle",
     "turret",
     "vessel",
     "warrant",
@@ -319,7 +330,7 @@ pub(crate) fn is_doubled_key_word_form(lowercase_word: &[u8]) -> bool {
 /// A listed word, alone or with more letters after it: two or more letters ("passing",
 /// "difference" after "differ") or one of `SINGLE_LETTER_ENDINGS`.
 fn starts_like_a_listed_word(lowercase_word: &[u8]) -> bool {
-    (1..=lowercase_word.len()).any(|prefix_length| {
+    let direct_match = (1..=lowercase_word.len()).any(|prefix_length| {
         let (prefix, rest) = lowercase_word.split_at(prefix_length);
         let ending_fits = match rest {
             [] => true,
@@ -327,7 +338,30 @@ fn starts_like_a_listed_word(lowercase_word: &[u8]) -> bool {
             _ => true,
         };
         ending_fits && is_doubled_key_word(prefix)
-    })
+    });
+    direct_match || matches_inflected_stem(lowercase_word)
+}
+
+/// Restores inflections that change or drop a final letter of a listed stem:
+/// `carry -> carries/carried`, `issue -> issuing`.
+fn matches_inflected_stem(lowercase_word: &[u8]) -> bool {
+    let mut candidate = [0u8; 24];
+    let replacement = if let Some(stem) = lowercase_word.strip_suffix(b"ies") {
+        Some((stem, b'y'))
+    } else if let Some(stem) = lowercase_word.strip_suffix(b"ied") {
+        Some((stem, b'y'))
+    } else {
+        lowercase_word.strip_suffix(b"ing").map(|stem| (stem, b'e'))
+    };
+    let Some((stem, final_letter)) = replacement else {
+        return false;
+    };
+    if stem.is_empty() || stem.len() >= candidate.len() {
+        return false;
+    }
+    candidate[..stem.len()].copy_from_slice(stem);
+    candidate[stem.len()] = final_letter;
+    is_doubled_key_word(&candidate[..=stem.len()])
 }
 
 /// A listed word with anything, or nothing, after it.

@@ -96,6 +96,13 @@ const GUARD_FROZEN: u8 = 1 << 0;
 const GUARD_ESCAPE: u8 = 1 << 1;
 const GUARD_REPLAY: u8 = 1 << 2;
 const GUARD_MAPPED: u8 = 1 << 3;
+const GUARD_APOSTROPHE: u8 = 1 << 4;
+const GUARD_RESUMED_LITERAL: u8 = 1 << 5;
+
+const CODE_PREFIX_NONE: u8 = 0;
+const CODE_PREFIX_HASH: u8 = 1;
+const CODE_PREFIX_DIGIT_AFTER_PREFIX: u8 = 2;
+const CODE_PREFIX_LEADING_ZERO: u8 = 3;
 
 /// ASCII fast path for `char::is_alphabetic` so Latin keys avoid Unicode table lookups.
 #[inline]
@@ -147,6 +154,10 @@ pub struct Engine {
     undo_apart: bool,
     /// The last word boundary was a symbol or digit, not a space: `a[0]`, `){`, `#ff`.
     after_symbol: bool,
+    /// Tracks `#`, `#<digits>`, `<word><digits>`, and leading `0` so hex literals stay raw.
+    code_prefix: u8,
+    /// True right after a lone `[` was restored before a space (Markdown `- [ ]`).
+    after_open_square_space: bool,
     /// An escape key was used in the word, so its raw keys no longer replay to what is shown.
     escaped: bool,
     /// Boundary keys typed since the previous word; 0 when there is no word to pick up.
@@ -188,6 +199,8 @@ impl Engine {
             tone_undo_key_index: NO_TONE_UNDO,
             undo_apart: false,
             after_symbol: false,
+            code_prefix: CODE_PREFIX_NONE,
+            after_open_square_space: false,
             escaped: false,
             boundaries_after_previous_word: 0,
             ends_as_shown: false,
@@ -243,6 +256,8 @@ impl Engine {
         self.undo_apart = false;
         self.last_mapped_key = None;
         self.after_symbol = false;
+        self.code_prefix = CODE_PREFIX_NONE;
+        self.after_open_square_space = false;
         self.escaped = false;
         self.boundaries_after_previous_word = 0;
         self.ends_as_shown = false;
@@ -259,7 +274,14 @@ impl Engine {
             self.reset();
             return "";
         }
-        self.build_committed_word(false);
+        if self.fast_guard & GUARD_APOSTROPHE != 0 {
+            self.fast_guard &= !GUARD_APOSTROPHE;
+            self.preedit.pop();
+            self.build_committed_word(false, false);
+            self.committed.push('\'');
+            return &self.committed;
+        }
+        self.build_committed_word(false, false);
         &self.committed
     }
 
@@ -278,11 +300,17 @@ impl Engine {
     /// finished word, the word is picked back up and `is_composing()` turns true, with
     /// `preedit()` equal to the word's text now before the cursor.
     pub fn backspace(&mut self) -> KeyResult {
+        if self.fast_guard & GUARD_APOSTROPHE != 0 {
+            self.fast_guard &= !GUARD_APOSTROPHE;
+            self.preedit.pop();
+            return KeyResult::Composing;
+        }
         let Some(last_index) = self.word.letters.len().checked_sub(1) else {
             self.step_back_toward_previous_word();
             self.ends_as_shown = self.is_composing();
             return KeyResult::PassThrough;
         };
+        let was_resumed_literal = self.fast_guard & GUARD_RESUMED_LITERAL != 0;
         let shows_all_typed_keys = self.preedit.chars().eq(self.raw_keys.iter().copied());
         let shows_typed_keys = (self.fast_guard & (GUARD_FROZEN | GUARD_REPLAY) != 0)
             && !self.escaped
@@ -298,7 +326,7 @@ impl Engine {
             self.word.set_tone(0);
         }
         self.last_mapped_key = None;
-        self.fast_guard &= !(GUARD_MAPPED | GUARD_ESCAPE);
+        self.fast_guard &= !(GUARD_MAPPED | GUARD_ESCAPE | GUARD_RESUMED_LITERAL);
         self.tone_undo_key_index = NO_TONE_UNDO;
         self.undo_apart = false;
         if self.word.letters.is_empty() {
@@ -310,9 +338,14 @@ impl Engine {
         // What is left is what the user sees; it becomes the text to restore.
         self.raw_keys.clear();
         self.raw_keys.extend(self.preedit.chars());
-        let frozen = self.validity() == Validity::Invalid;
-        self.set_guard(GUARD_FROZEN, frozen);
-        self.set_guard(GUARD_REPLAY, shows_typed_keys);
+        if was_resumed_literal {
+            self.set_guard(GUARD_FROZEN, true);
+            self.set_guard(GUARD_REPLAY, false);
+        } else {
+            let frozen = self.validity() == Validity::Invalid;
+            self.set_guard(GUARD_FROZEN, frozen);
+            self.set_guard(GUARD_REPLAY, shows_typed_keys);
+        }
         if keys_can_be_typed_again && let Some(keys_before_last) = typed_count.checked_sub(1) {
             self.keep_typed_keys_that_show_the_same(&typed_keys[..keys_before_last]);
         }
@@ -351,6 +384,23 @@ impl Engine {
     pub fn process_key_ref(&mut self, key: char) -> KeyResultRef<'_> {
         let mut previously_mapped = None;
         if self.fast_guard != 0 {
+            if self.fast_guard & GUARD_APOSTROPHE != 0 {
+                self.fast_guard &= !GUARD_APOSTROPHE;
+                if is_letter(key) {
+                    return self.resolve_apostrophe_contraction(key);
+                }
+                self.preedit.pop();
+                self.build_committed_word(false, false);
+                self.committed.push('\'');
+                self.committed.push(key);
+                self.after_symbol = !key.is_whitespace();
+                self.code_prefix = if key.is_ascii_digit() {
+                    CODE_PREFIX_DIGIT_AFTER_PREFIX
+                } else {
+                    CODE_PREFIX_NONE
+                };
+                return KeyResultRef::Commit(&self.committed);
+            }
             if self.fast_guard == GUARD_FROZEN {
                 if self.word.letters.len() >= MAX_WORD_LETTERS || !is_letter(key) {
                     return self.finish_with_boundary_ref(key);
@@ -365,9 +415,10 @@ impl Engine {
                 return self.append_literal_ref(key);
             }
             if self.fast_guard & GUARD_REPLAY != 0 {
-                self.fast_guard &= !GUARD_REPLAY;
+                let was_resumed_literal = self.fast_guard & GUARD_RESUMED_LITERAL != 0;
+                self.fast_guard &= !(GUARD_REPLAY | GUARD_RESUMED_LITERAL);
                 if self.key_edits_word(key) {
-                    self.replay_raw_keys();
+                    self.replay_raw_keys_for(key, was_resumed_literal);
                 }
             }
             if self.fast_guard & GUARD_MAPPED != 0 {
@@ -390,9 +441,39 @@ impl Engine {
         } else if self.word.letters.len() >= MAX_WORD_LETTERS {
             return self.finish_with_boundary_ref(key);
         }
+        if self.word.letters.is_empty() && self.code_prefix != CODE_PREFIX_NONE && is_letter(key) {
+            let freeze_code = self.code_prefix == CODE_PREFIX_DIGIT_AFTER_PREFIX
+                || (self.code_prefix == CODE_PREFIX_LEADING_ZERO && matches!(key, 'x' | 'X'));
+            self.code_prefix = CODE_PREFIX_NONE;
+            if freeze_code {
+                self.word.push(Letter::plain(key));
+                self.raw_keys.push(key);
+                self.preedit.push(key);
+                self.fast_guard |= GUARD_FROZEN;
+                self.ends_as_shown = false;
+                return KeyResultRef::Composing;
+            }
+        }
         let action = action_for(self.config.input_method, key);
+        if self.word.letters.is_empty() && !is_letter(key) && action != Action::Boundary {
+            self.code_prefix = CODE_PREFIX_NONE;
+        }
         match action {
-            Action::Boundary => return self.finish_with_boundary_ref(key),
+            Action::Boundary => {
+                if key == '\''
+                    && self.is_composing()
+                    && !self.is_frozen()
+                    && self.transformed
+                    && self.config.restore_invalid_word
+                    && self.config.spell_check
+                    && self.word.letters.len() < MAX_WORD_LETTERS
+                {
+                    self.fast_guard |= GUARD_APOSTROPHE;
+                    self.preedit.push('\'');
+                    return KeyResultRef::Composing;
+                }
+                return self.finish_with_boundary_ref(key);
+            }
             Action::PlainLetter => {
                 self.word.push(Letter::plain(key));
                 self.raw_keys.push(key);
@@ -457,10 +538,50 @@ impl Engine {
     }
 
     #[cold]
+    fn resolve_apostrophe_contraction(&mut self, key: char) -> KeyResultRef<'_> {
+        self.restore_typed_keys();
+        self.word.push(Letter::plain('\''));
+        self.raw_keys.push('\'');
+        self.word.push(Letter::plain(key));
+        self.raw_keys.push(key);
+        self.fast_guard |= GUARD_FROZEN;
+        self.ends_as_shown = false;
+        self.refresh_preedit();
+        KeyResultRef::Composing
+    }
+
+    #[cold]
     fn replay_raw_keys(&mut self) {
         let (keys, count) = copy_keys(&self.raw_keys);
         let after_symbol = self.after_symbol;
         self.replay_keys(&keys[..count], after_symbol);
+    }
+
+    /// Replays raw keys unless the user already backspaced into a frozen word and is now
+    /// pressing a different tone key (`text<s` stays `texs` instead of turning into `té`).
+    #[cold]
+    fn replay_raw_keys_for(&mut self, next_key: char, was_resumed_literal: bool) {
+        if !was_resumed_literal
+            && let Action::Tone(new_tone) = action_for(self.config.input_method, next_key)
+            && new_tone != 0
+        {
+            let (keys, count) = copy_keys(&self.raw_keys);
+            let after_symbol = self.after_symbol;
+            let config = self.config;
+            let mut trial = self
+                .trial
+                .take()
+                .unwrap_or_else(|| Box::new(Engine::new(config)));
+            trial.config = config;
+            let replayed = trial.replay_keys(&keys[..count], after_symbol);
+            let overwrites_existing_tone =
+                replayed && trial.word.tone != 0 && trial.word.tone != new_tone;
+            self.trial = Some(trial);
+            if overwrites_existing_tone {
+                return;
+            }
+        }
+        self.replay_raw_keys();
     }
 
     /// Rebuilds the word as if `keys` had just been typed. A Vietnamese character, which the
@@ -540,7 +661,7 @@ impl Engine {
         self.refresh_preedit();
         let frozen = self.validity() == Validity::Invalid;
         self.set_guard(GUARD_FROZEN, frozen);
-        self.fast_guard |= GUARD_REPLAY;
+        self.fast_guard |= GUARD_REPLAY | GUARD_RESUMED_LITERAL;
     }
 
     fn append_literal_ref(&mut self, key: char) -> KeyResultRef<'_> {
@@ -560,8 +681,30 @@ impl Engine {
     fn finish_with_boundary_ref(&mut self, key: char) -> KeyResultRef<'_> {
         if !self.is_composing() {
             let boundaries = self.boundaries_after_previous_word;
+            let previous_code_prefix = self.code_prefix;
+            let previous_after_symbol = self.after_symbol;
             self.reset();
             self.after_symbol = !key.is_whitespace();
+            self.after_open_square_space = false;
+            self.code_prefix = if key == '#' {
+                CODE_PREFIX_HASH
+            } else if key.is_ascii_digit() {
+                if matches!(
+                    previous_code_prefix,
+                    CODE_PREFIX_HASH | CODE_PREFIX_DIGIT_AFTER_PREFIX
+                ) {
+                    CODE_PREFIX_DIGIT_AFTER_PREFIX
+                } else if key == '0'
+                    && !previous_after_symbol
+                    && previous_code_prefix == CODE_PREFIX_NONE
+                {
+                    CODE_PREFIX_LEADING_ZERO
+                } else {
+                    CODE_PREFIX_NONE
+                }
+            } else {
+                CODE_PREFIX_NONE
+            };
             if boundaries > 0 && boundaries < MAX_BOUNDARIES_AFTER_WORD {
                 self.boundaries_after_previous_word = boundaries + 1;
             }
@@ -569,7 +712,9 @@ impl Engine {
         }
         let can_rebuild = !self.escaped && self.raw_keys.len() <= MAX_WORD_LETTERS;
         let saved_after_symbol = self.after_symbol;
-        self.build_committed_word(can_rebuild);
+        let force_restore_bracket = self.should_restore_bracket_word(key);
+        let restored_open_square = force_restore_bracket && self.raw_keys.as_slice() == ['['];
+        self.build_committed_word(can_rebuild, force_restore_bracket);
         let word_len = self.committed.len();
         self.committed.push(key);
         if can_rebuild {
@@ -581,16 +726,43 @@ impl Engine {
             self.previous_word_len = 0;
         }
         self.after_symbol = !key.is_whitespace();
+        self.after_open_square_space = restored_open_square && key == ' ';
+        self.code_prefix = if key.is_ascii_digit() {
+            CODE_PREFIX_DIGIT_AFTER_PREFIX
+        } else {
+            CODE_PREFIX_NONE
+        };
         KeyResultRef::Commit(&self.committed)
+    }
+
+    fn should_restore_bracket_word(&self, boundary_key: char) -> bool {
+        if !self.config.restore_invalid_word || !self.config.spell_check || !self.transformed {
+            return false;
+        }
+        let first = self.raw_keys.first().copied();
+        if (first == Some('[') && boundary_key == ']')
+            || (first == Some('{') && boundary_key == '}')
+        {
+            return true;
+        }
+        if matches!(self.raw_keys.as_slice(), ['{'] | ['}']) {
+            return true;
+        }
+        self.raw_keys.as_slice() == ['[']
+            && (boundary_key == ' '
+                || boundary_key.is_ascii_digit()
+                || matches!(boundary_key, '"' | '\'' | '(' | '[' | '{' | '-' | '+' | '`'))
     }
 
     /// Populates `self.committed` with the finished word (swapping `preedit` in place without
     /// copying on the common path) and resets the composing state.
     #[inline]
-    fn build_committed_word(&mut self, save_keys: bool) {
+    fn build_committed_word(&mut self, save_keys: bool, force_restore_bracket: bool) {
         let gives_back_typed_keys = self.transformed
             && !self.ends_as_shown
-            && (self.should_restore_unfinished_word() || self.should_give_back_english_word());
+            && (force_restore_bracket
+                || self.should_restore_unfinished_word()
+                || self.should_give_back_english_word());
         if gives_back_typed_keys {
             self.committed.clear();
             self.committed.extend(self.raw_keys.iter());
@@ -651,6 +823,9 @@ impl Engine {
     fn refresh_preedit(&mut self) {
         self.preedit.clear();
         self.word.render(self.config.tone_style, &mut self.preedit);
+        if self.fast_guard & GUARD_APOSTROPHE != 0 {
+            self.preedit.push('\'');
+        }
     }
 
     fn drop_tone_without_vowels(&mut self) {
@@ -665,6 +840,15 @@ impl Engine {
         if self.word.mark_bits & MARK_BIT_HOOK == 0
             || self.word.vowel_bits & (VOWEL_BIT_U | VOWEL_BIT_O) != (VOWEL_BIT_U | VOWEL_BIT_O)
         {
+            return false;
+        }
+        let w_followed_by_tone = self.raw_keys.len() >= 2
+            && matches!(self.raw_keys[0], 'w' | 'W')
+            && matches!(
+                action_for(self.config.input_method, self.raw_keys[1]),
+                Action::Tone(1..=5)
+            );
+        if w_followed_by_tone {
             return false;
         }
         let layout = self.word.layout();
@@ -1074,8 +1258,10 @@ impl Engine {
         upper: bool,
         previously_mapped: Option<char>,
     ) -> bool {
-        if self.after_symbol && !self.is_composing() {
-            // "a[0]" and "){" are code, not ơ and ư.
+        if (self.after_symbol || (key == ']' && self.after_open_square_space))
+            && !self.is_composing()
+        {
+            // "a[0]", "){", and "- [ ]" are code or markdown, not ơ and ư.
             return false;
         }
         if self.undo_mapped_letter(key, base, previously_mapped) {

@@ -303,3 +303,103 @@ fn a_third_press_of_the_key_keeps_the_doubled_word_on_screen() {
         ],
     );
 }
+
+#[test]
+fn brackets_in_markdown_and_code_stay_brackets() {
+    check(
+        "brackets in markdown and code",
+        &[
+            ("- [ ] ", "- [ ] "),
+            ("- [x] ", "- [x] "),
+            ("[FIX] ", "[FIX] "),
+            ("[is] ", "[is] "),
+            ("[i] ", "[i] "),
+            ("[0] ", "[0] "),
+            ("[] ", "[] "),
+            ("{} ", "{} "),
+            ("{x} ", "{x} "),
+            ("{ } ", "{ } "),
+            ("let x = [1, 2]; ", "let x = [1, 2]; "),
+            ("fn(x) { return } ", "fn(x) { return } "),
+            ("const a = { b: 1 }; ", "const a = { b: 1 }; "),
+        ],
+    );
+}
+
+#[test]
+fn english_contractions_do_not_commit_vietnamese_at_apostrophe() {
+    check(
+        "contractions",
+        &[
+            ("won't ", "won't "),
+            ("didn't ", "didn't "),
+            ("isn't ", "isn't "),
+            ("hasn't ", "hasn't "),
+            ("doesn't ", "doesn't "),
+            ("there's ", "there's "),
+            ("here's ", "here's "),
+            ("boss's ", "boss's "),
+            ("user's ", "user's "),
+            ("'chaof' ", "'chào' "),
+            ("'pass' ", "'pass' "),
+        ],
+    );
+}
+
+#[test]
+fn doubled_key_inflections_and_missing_stems_stay_english() {
+    check(
+        "inflections and missing stems",
+        &[
+            ("issuing ", "issuing "),
+            ("carries ", "carries "),
+            ("carried ", "carried "),
+            ("marries ", "marries "),
+            ("married ", "married "),
+            ("hurries ", "hurries "),
+            ("berries ", "berries "),
+            ("cherries ", "cherries "),
+            ("territories ", "territories "),
+            ("affair ", "affair "),
+            ("affirm ", "affirm "),
+            ("assure ", "assure "),
+            ("assuring ", "assuring "),
+            ("baffle ", "baffle "),
+            ("baffling ", "baffling "),
+            ("burrows ", "burrows "),
+            ("cassette ", "cassette "),
+            ("curry ", "curry "),
+            ("curries ", "curries "),
+            ("quarrel ", "quarrel "),
+            ("raffle ", "raffle "),
+            ("suffix ", "suffix "),
+            ("suffixes ", "suffixes "),
+            ("truffles ", "truffles "),
+        ],
+    );
+}
+
+#[test]
+fn hex_literals_and_wrong_stay_as_typed() {
+    check(
+        "hex literals and wrong",
+        &[
+            ("#ff00aa ", "#ff00aa "),
+            ("#1122aa ", "#1122aa "),
+            ("0xaa ", "0xaa "),
+            ("0xee ", "0xee "),
+            ("0xoo ", "0xoo "),
+            ("0xff ", "0xff "),
+            ("a1aa ", "a1aa "),
+            ("5trieeju ", "5triệu "),
+            ("100ngafn ", "100ngàn "),
+            ("#chaof ", "#chào "),
+            ("wrong ", "wrong "),
+            ("Wrong ", "Wrong "),
+            ("WRONG ", "WRONG "),
+            ("wf ", "ừ "),
+            ("wocs ", "ước "),
+            ("wongr ", "ưởng "),
+        ],
+    );
+}

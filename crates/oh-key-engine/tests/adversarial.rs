@@ -359,7 +359,7 @@ const BACK_RHYMES_WITH_HORN_PAIR: &[&str] = &[
 
 const GI_RHYMES: &[&str] = &[
     "a", "ac", "am", "an", "ang", "ao", "ap", "at", "au", "ay", "ăn", "ăng", "ăt", "ân", "âng",
-    "ât", "âu", "ên", "êng", "ôn", "ông", "ơ", "ơi", "ơn", "u", "ư",
+    "ât", "âu", "êc", "ên", "êng", "ôn", "ông", "ơ", "ơi", "ơn", "u", "ư",
 ];
 
 const ROUND_ONSETS: &[&str] = &["h", "kh", "l", "ng", "x", "th", "t", "d", "ch", "đ", "s"];
@@ -398,13 +398,7 @@ fn tones_for(rhyme: &str) -> Vec<usize> {
 fn build_syllables() -> Vec<Syllable> {
     let mut pairs: Vec<(&'static str, &'static str)> = Vec::new();
     for &onset in FRONT_ONSETS {
-        let keeps_rhyme = |rhyme: &&&str| !(onset == "k" && **rhyme == "iu");
-        pairs.extend(
-            FRONT_RHYMES
-                .iter()
-                .filter(keeps_rhyme)
-                .map(|&rhyme| (onset, rhyme)),
-        );
+        pairs.extend(FRONT_RHYMES.iter().map(|&rhyme| (onset, rhyme)));
     }
     for onset in PLAIN_ONSETS.iter().chain(BACK_ONSET_EXTRAS) {
         pairs.extend(

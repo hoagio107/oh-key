@@ -302,7 +302,7 @@ fn english_words_survive() {
             ("world", "world"),
             ("code", "code"),
             ("jazz", "jazz"),
-            ("zoo", "zoo"),
+            ("zone", "zone"),
             ("user@example.com", "user@example.com"),
             ("error ", "error "),
             ("office ", "office "),
@@ -368,6 +368,93 @@ fn a_c_that_only_starts_ich_or_ech_gives_the_word_back() {
             ("hics ", "híc "),
             ("hics hics ", "híc híc "),
             ("mic ", "mic "),
+        ],
+    );
+}
+
+#[test]
+fn vietnamese_slang_and_rare_rhymes() {
+    check(
+        "z and dz initials in telex",
+        telex(),
+        &[
+            ("zoo", "zô"),
+            ("zieen", "ziên"),
+            ("zoo zieen", "zô ziên"),
+            ("zaayj", "zậy"),
+            ("zaj", "zạ"),
+            ("zif", "zì"),
+            ("zowis", "zới"),
+            ("zeef", "zề"),
+            ("zuwx", "zữ"),
+            ("zooif", "zồi"),
+            ("zij", "zị"),
+            ("zuyeen", "zuyên"),
+            ("Zoo", "Zô"),
+            ("ZOO", "ZÔ"),
+            ("Zieen", "Ziên"),
+            ("dzoo", "dzô"),
+            ("dzieen", "dziên"),
+            ("dzaayj", "dzậy"),
+            ("dzij", "dzị"),
+            ("dzuwx", "dzữ"),
+            ("dzoo dzieen", "dzô dziên"),
+        ],
+    );
+    check(
+        "z and dz initials in vni",
+        Config {
+            input_method: InputMethod::Vni,
+            ..telex()
+        },
+        &[("zo6", "zô"), ("zie6n", "ziên"), ("dzo6", "dzô")],
+    );
+    check(
+        "z edge cases and english non-collisions",
+        telex(),
+        &[
+            ("zz", "zz"),
+            ("zzz", "zzz"),
+            ("az", "az"),
+            ("asz", "a"),
+            ("zasz", "za"),
+            ("dzosz", "dzo"),
+            ("jazz", "jazz"),
+            ("zone", "zone"),
+            ("zip", "zip"),
+            ("zebra", "zebra"),
+            ("zombie", "zombie"),
+            ("arizona", "arizona"),
+            ("isuzu", "isuzu"),
+            ("lorenzo", "lorenzo"),
+        ],
+    );
+    check(
+        "giec, kiu, and rare rhymes",
+        telex(),
+        &[
+            ("gieecs ", "giếc "),
+            ("gieecj ", "giệc "),
+            ("meecs ", "meecs "),
+            ("kius", "kíu"),
+            ("kiur", "kỉu"),
+            ("kiuj", "kịu"),
+            ("oawps", "oắp"),
+            ("ngoawps", "ngoắp"),
+            ("hoawps", "hoắp"),
+            ("buwpj", "bựp"),
+            ("cuwpj", "cựp"),
+            ("bowng", "bơng"),
+            ("lowng", "lơng"),
+            ("xowng", "xơng"),
+            ("xowcs", "xớc"),
+            ("leeng kheeng", "lêng khêng"),
+            ("keeng", "kêng"),
+            ("typs", "týp"),
+            ("quyps", "quýp"),
+            ("toechs", "toéch"),
+            ("loechs", "loéch"),
+            ("poems", "poems"),
         ],
     );
 }

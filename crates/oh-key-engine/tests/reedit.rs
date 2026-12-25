@@ -300,3 +300,20 @@ fn a_backspace_on_the_doubled_letter_takes_it_off() {
         telex,
     );
 }
+
+#[test]
+fn editing_a_restored_english_word_keeps_it_english() {
+    check_table(
+        &[
+            ("pass <<t ", "past "),
+            ("boss <<t ", "bost "),
+            ("loss <<t ", "lost "),
+            ("less <<t ", "lest "),
+            ("mass <<t ", "mast "),
+            ("mess <<t ", "mest "),
+            ("miss <<t ", "mist "),
+            ("text<s ", "texs "),
+        ],
+        telex,
+    );
+}

@@ -39,18 +39,17 @@ const INCOMPLETE_SEQUENCES: &[&[u8]] = &[
 
 /// Finals that may follow each group of vowel sequences.
 const FINALS_AFTER_SEQUENCES: &[(&[&[u8]], u8)] = &[
-    (&[b"a", b"e", b"oa"], ANY_FINAL),
+    (&[b"a", b"e", b"E", b"oa"], ANY_FINAL),
     (
         &[
-            b"A", b"B", b"o", b"O", b"u", b"ie", b"iE", b"uo", b"Uo", b"UP",
+            b"A", b"B", b"o", b"O", b"P", b"u", b"U", b"oB", b"ie", b"iE", b"uo", b"Uo", b"UP",
         ],
         ROUND,
     ),
-    (&[b"E", b"i"], NO_NG),
-    (&[b"P"], FINAL_M | FINAL_N | FINAL_P | FINAL_T),
-    (&[b"U", b"uO", b"oB"], NO_P),
-    (&[b"y"], FINAL_T),
-    (&[b"oe"], FINAL_N | FINAL_T),
+    (&[b"i"], NO_NG),
+    (&[b"uO"], NO_P),
+    (&[b"y"], FINAL_P | FINAL_T),
+    (&[b"oe"], FINAL_C | FINAL_CH | FINAL_N | FINAL_T),
     (&[b"ua", b"uA"], FINAL_N | FINAL_NG | FINAL_T),
     (&[b"ue", b"uE"], FINAL_C | FINAL_CH | FINAL_N | FINAL_NH),
     (
@@ -71,10 +70,9 @@ pub(crate) const COMPLETENESS_COMPLETE: u8 = 1;
 pub(crate) const COMPLETENESS_INCOMPLETE: u8 = 2;
 
 const K_ALLOWED_SEQUENCES: &[&[u8]] = &[
-    b"e", b"i", b"y", b"E", b"eo", b"eu", b"Eu", b"ia", b"ie", b"iE", b"ieu", b"iEu",
+    b"e", b"i", b"y", b"E", b"eo", b"eu", b"Eu", b"ia", b"ie", b"iE", b"iu", b"ieu", b"iEu",
 ];
 
-const SLOT_E: usize = sequence_slot(b"e");
 const SLOT_E_ROOF: usize = sequence_slot(b"E");
 const SLOT_I: usize = sequence_slot(b"i");
 const SLOT_Y: usize = sequence_slot(b"y");
@@ -238,8 +236,8 @@ pub(crate) fn initial_accepts_vowels(
 }
 
 /// "c" after i, ê or quy only starts ich, êch or quych: "dísc" and "mếc" are not words, so a
-/// marked word that stops there is given back as typed ("disc", "pics"). Three words people
-/// do write this way are kept: the interjection híc, míc (a microphone) and tíc (tíc tắc).
+/// marked word that stops there is given back as typed ("disc", "pics"). Keep híc, míc
+/// (a microphone), tíc (tíc tắc), and giếc/giệc (where `gi` absorbs the `i` of `iêc`).
 #[inline]
 pub(crate) fn final_waits_for_h(initial: InitialKind, slot: usize, final_bit: u8) -> bool {
     if final_bit != FINAL_C {
@@ -247,21 +245,18 @@ pub(crate) fn final_waits_for_h(initial: InitialKind, slot: usize, final_bit: u8
     }
     match slot {
         SLOT_I => initial != InitialKind::Hmt,
-        SLOT_E_ROOF => true,
+        SLOT_E_ROOF => initial != InitialKind::Gi,
         SLOT_Y => initial == InitialKind::Qu,
         _ => false,
     }
 }
 
-/// Pairs that fail the vowel/final table but are still words: quynh, quỵch, giêng; quyc is the prefix of quych.
+/// Pairs that fail the vowel/final table but are still words: quynh, quỵch; quyc is the prefix of quych.
 #[inline]
 pub(crate) fn is_vowel_final_exception(initial: InitialKind, slot: usize, final_bit: u8) -> bool {
     match initial {
         InitialKind::Qu => {
             slot == SLOT_Y && final_bit & (FINAL_C | FINAL_CH | FINAL_N | FINAL_NH) != 0
-        }
-        InitialKind::Gi => {
-            (slot == SLOT_E || slot == SLOT_E_ROOF) && final_bit & (FINAL_N | FINAL_NG) != 0
         }
         _ => false,
     }

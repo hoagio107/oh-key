@@ -179,7 +179,7 @@ const fn letter_class_table() -> [[u8; 4]; 128] {
     }
     table[b'd' as usize][0] = CLASS_CONSONANT;
     table[b'd' as usize][3] = CLASS_CONSONANT;
-    let consonants = b"bcghklmnpqrstvx";
+    let consonants = b"bcghklmnpqrstvxz";
     let mut index = 0;
     while index < consonants.len() {
         table[consonants[index] as usize][0] = CLASS_CONSONANT;
