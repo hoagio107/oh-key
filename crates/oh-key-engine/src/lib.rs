@@ -15,7 +15,10 @@ mod tables;
 mod undo_idioms;
 mod word;
 
-use letter::{Letter, MARK_BIT_HOOK, Mark, VOWEL_BIT_A, VOWEL_BIT_E, VOWEL_BIT_O, VOWEL_BIT_U};
+use letter::{
+    Letter, MARK_BIT_HOOK, MARK_BIT_ROOF, MARK_BIT_STROKE, Mark, VOWEL_BIT_A, VOWEL_BIT_E,
+    VOWEL_BIT_O, VOWEL_BIT_U,
+};
 use method::{Action, HookKind, action_for};
 use word::{Validity, Word};
 
@@ -156,8 +159,12 @@ pub struct Engine {
     after_symbol: bool,
     /// Tracks `#`, `#<digits>`, `<word><digits>`, and leading `0` so hex literals stay raw.
     code_prefix: u8,
-    /// True right after a lone `[` was restored before a space (Markdown `- [ ]`).
-    after_open_square_space: bool,
+    /// Unclosed literal `[` on the current line, capped at 16.
+    open_square_brackets: u8,
+    /// Unclosed literal `{` on the current line, capped at 16.
+    open_curly_braces: u8,
+    /// Last literal boundary or bracket committed or passed through, for `<BS>` tracking.
+    last_pass_char: char,
     /// An escape key was used in the word, so its raw keys no longer replay to what is shown.
     escaped: bool,
     /// Boundary keys typed since the previous word; 0 when there is no word to pick up.
@@ -200,7 +207,9 @@ impl Engine {
             undo_apart: false,
             after_symbol: false,
             code_prefix: CODE_PREFIX_NONE,
-            after_open_square_space: false,
+            open_square_brackets: 0,
+            open_curly_braces: 0,
+            last_pass_char: '\0',
             escaped: false,
             boundaries_after_previous_word: 0,
             ends_as_shown: false,
@@ -257,7 +266,9 @@ impl Engine {
         self.last_mapped_key = None;
         self.after_symbol = false;
         self.code_prefix = CODE_PREFIX_NONE;
-        self.after_open_square_space = false;
+        self.open_square_brackets = 0;
+        self.open_curly_braces = 0;
+        self.last_pass_char = '\0';
         self.escaped = false;
         self.boundaries_after_previous_word = 0;
         self.ends_as_shown = false;
@@ -306,6 +317,18 @@ impl Engine {
             return KeyResult::Composing;
         }
         let Some(last_index) = self.word.letters.len().checked_sub(1) else {
+            match self.last_pass_char {
+                '[' => {
+                    self.open_square_brackets = self.open_square_brackets.saturating_sub(1);
+                    self.after_symbol = false;
+                }
+                '{' => {
+                    self.open_curly_braces = self.open_curly_braces.saturating_sub(1);
+                    self.after_symbol = false;
+                }
+                _ => {}
+            }
+            self.last_pass_char = '\0';
             self.step_back_toward_previous_word();
             self.ends_as_shown = self.is_composing();
             return KeyResult::PassThrough;
@@ -330,7 +353,19 @@ impl Engine {
         self.tone_undo_key_index = NO_TONE_UNDO;
         self.undo_apart = false;
         if self.word.letters.is_empty() {
+            let open_square = self.open_square_brackets;
+            let open_curly = self.open_curly_braces;
+            let after_symbol = self.after_symbol;
+            let code_prefix = self.code_prefix;
+            let last_pass_char = self.last_pass_char;
+            let boundaries = self.boundaries_after_previous_word;
             self.reset();
+            self.open_square_brackets = open_square;
+            self.open_curly_braces = open_curly;
+            self.after_symbol = after_symbol;
+            self.code_prefix = code_prefix;
+            self.last_pass_char = last_pass_char;
+            self.boundaries_after_previous_word = boundaries;
             return KeyResult::Composing;
         }
         self.drop_tone_without_vowels();
@@ -389,11 +424,17 @@ impl Engine {
                 if is_letter(key) {
                     return self.resolve_apostrophe_contraction(key);
                 }
+                let open_square = self.open_square_brackets;
+                let open_curly = self.open_curly_braces;
                 self.preedit.pop();
                 self.build_committed_word(false, false);
+                self.open_square_brackets = open_square;
+                self.open_curly_braces = open_curly;
                 self.committed.push('\'');
                 self.committed.push(key);
+                self.update_open_brackets_for_str_current();
                 self.after_symbol = !key.is_whitespace();
+                self.last_pass_char = key;
                 self.code_prefix = if key.is_ascii_digit() {
                     CODE_PREFIX_DIGIT_AFTER_PREFIX
                 } else {
@@ -442,8 +483,11 @@ impl Engine {
             return self.finish_with_boundary_ref(key);
         }
         if self.word.letters.is_empty() && self.code_prefix != CODE_PREFIX_NONE && is_letter(key) {
-            let freeze_code = self.code_prefix == CODE_PREFIX_DIGIT_AFTER_PREFIX
-                || (self.code_prefix == CODE_PREFIX_LEADING_ZERO && matches!(key, 'x' | 'X'));
+            let freeze_code = matches!(
+                self.code_prefix,
+                CODE_PREFIX_HASH | CODE_PREFIX_DIGIT_AFTER_PREFIX
+            ) || (self.code_prefix == CODE_PREFIX_LEADING_ZERO
+                && matches!(key, 'x' | 'X'));
             self.code_prefix = CODE_PREFIX_NONE;
             if freeze_code {
                 self.word.push(Letter::plain(key));
@@ -460,7 +504,10 @@ impl Engine {
         }
         match action {
             Action::Boundary => {
+                let starts_with_bracket =
+                    matches!(self.raw_keys.first(), Some('[' | '{' | ']' | '}'));
                 if key == '\''
+                    && !starts_with_bracket
                     && self.is_composing()
                     && !self.is_frozen()
                     && self.transformed
@@ -483,6 +530,11 @@ impl Engine {
             }
             Action::Escape => return self.start_escape_ref(key),
             _ => {}
+        }
+        if let Action::MapLetter { base, .. } = action
+            && self.pop_matching_mapped_letter(key, base as char, previously_mapped)
+        {
+            return self.finish_undone_bracket_ref(key);
         }
         let consumed = if self.word.letters.is_empty()
             && !matches!(action, Action::TelexW | Action::MapLetter { .. })
@@ -588,11 +640,17 @@ impl Engine {
     /// keys hold once a backspace has turned them into the shown text, goes back in as its
     /// letter and tone. Returns false when a key would have ended the word.
     fn replay_keys(&mut self, keys: &[char], after_symbol: bool) -> bool {
+        let open_square = self.open_square_brackets;
+        let open_curly = self.open_curly_braces;
         self.reset();
+        self.open_square_brackets = open_square;
+        self.open_curly_braces = open_curly;
         self.after_symbol = after_symbol;
         for &key in keys {
             if !self.replay_key(key) {
                 self.reset();
+                self.open_square_brackets = open_square;
+                self.open_curly_braces = open_curly;
                 return false;
             }
         }
@@ -652,7 +710,11 @@ impl Engine {
 
     fn show_keys_as_typed(&mut self, keys: &[char]) {
         let after_symbol = self.previous_word_after_symbol;
+        let open_square = self.open_square_brackets;
+        let open_curly = self.open_curly_braces;
         self.reset();
+        self.open_square_brackets = open_square;
+        self.open_curly_braces = open_curly;
         self.after_symbol = after_symbol;
         self.raw_keys.extend_from_slice(keys);
         for &key in keys {
@@ -683,9 +745,14 @@ impl Engine {
             let boundaries = self.boundaries_after_previous_word;
             let previous_code_prefix = self.code_prefix;
             let previous_after_symbol = self.after_symbol;
+            let open_square = self.open_square_brackets;
+            let open_curly = self.open_curly_braces;
             self.reset();
+            self.open_square_brackets = open_square;
+            self.open_curly_braces = open_curly;
+            self.update_open_brackets_for_char(key);
             self.after_symbol = !key.is_whitespace();
-            self.after_open_square_space = false;
+            self.last_pass_char = key;
             self.code_prefix = if key == '#' {
                 CODE_PREFIX_HASH
             } else if key.is_ascii_digit() {
@@ -712,11 +779,19 @@ impl Engine {
         }
         let can_rebuild = !self.escaped && self.raw_keys.len() <= MAX_WORD_LETTERS;
         let saved_after_symbol = self.after_symbol;
+        let open_square = self.open_square_brackets;
+        let open_curly = self.open_curly_braces;
         let force_restore_bracket = self.should_restore_bracket_word(key);
-        let restored_open_square = force_restore_bracket && self.raw_keys.as_slice() == ['['];
-        self.build_committed_word(can_rebuild, force_restore_bracket);
+        let force_restore_digit_token = self.should_restore_digit_token(key);
+        self.build_committed_word(
+            can_rebuild,
+            force_restore_bracket || force_restore_digit_token,
+        );
+        self.open_square_brackets = open_square;
+        self.open_curly_braces = open_curly;
         let word_len = self.committed.len();
         self.committed.push(key);
+        self.update_open_brackets_for_str_current();
         if can_rebuild {
             self.previous_word_after_symbol = saved_after_symbol;
             self.previous_word_len = word_len;
@@ -726,7 +801,7 @@ impl Engine {
             self.previous_word_len = 0;
         }
         self.after_symbol = !key.is_whitespace();
-        self.after_open_square_space = restored_open_square && key == ' ';
+        self.last_pass_char = key;
         self.code_prefix = if key.is_ascii_digit() {
             CODE_PREFIX_DIGIT_AFTER_PREFIX
         } else {
@@ -735,8 +810,105 @@ impl Engine {
         KeyResultRef::Commit(&self.committed)
     }
 
+    fn update_open_brackets_for_char(&mut self, key: char) {
+        match key {
+            '[' => self.open_square_brackets = self.open_square_brackets.saturating_add(1).min(16),
+            ']' => self.open_square_brackets = self.open_square_brackets.saturating_sub(1),
+            '{' => self.open_curly_braces = self.open_curly_braces.saturating_add(1).min(16),
+            '}' => self.open_curly_braces = self.open_curly_braces.saturating_sub(1),
+            '\n' | '\r' => {
+                self.open_square_brackets = 0;
+                self.open_curly_braces = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn update_open_brackets_for_str_current(&mut self) {
+        let mut open_square = self.open_square_brackets;
+        let mut open_curly = self.open_curly_braces;
+        for &byte in self.committed.as_bytes() {
+            match byte {
+                b'[' => open_square = open_square.saturating_add(1).min(16),
+                b']' => open_square = open_square.saturating_sub(1),
+                b'{' => open_curly = open_curly.saturating_add(1).min(16),
+                b'}' => open_curly = open_curly.saturating_sub(1),
+                b'\n' | b'\r' => {
+                    open_square = 0;
+                    open_curly = 0;
+                }
+                _ => {}
+            }
+        }
+        self.open_square_brackets = open_square;
+        self.open_curly_braces = open_curly;
+    }
+
+    fn finish_undone_bracket_ref(&mut self, key: char) -> KeyResultRef<'_> {
+        let open_square = self.open_square_brackets;
+        let open_curly = self.open_curly_braces;
+        self.committed.clear();
+        if !self.word.letters.is_empty() {
+            self.refresh_preedit();
+            self.committed.push_str(&self.preedit);
+        }
+        self.committed.push(key);
+        self.reset();
+        self.open_square_brackets = open_square;
+        self.open_curly_braces = open_curly;
+        self.update_open_brackets_for_char(key);
+        self.after_symbol = true;
+        self.last_pass_char = key;
+        KeyResultRef::Commit(&self.committed)
+    }
+
+    fn should_restore_digit_token(&self, boundary_key: char) -> bool {
+        if !boundary_key.is_ascii_digit()
+            || !matches!(
+                self.config.input_method,
+                InputMethod::Telex | InputMethod::SimpleTelex
+            )
+            || !self.config.restore_invalid_word
+            || !self.config.spell_check
+            || !self.transformed
+        {
+            return false;
+        }
+        if self.key_undone {
+            return true;
+        }
+        if self.word.mark_bits & (MARK_BIT_ROOF | MARK_BIT_STROKE) != 0
+            || (self.word.mark_bits != 0 && self.word.tone != 0)
+        {
+            return false;
+        }
+        let layout = self.word.layout();
+        if layout.vowel_len() != 1 {
+            return false;
+        }
+        let is_open_syllable = layout.vowel_end == self.word.letters.len();
+        if is_open_syllable {
+            return true;
+        }
+        self.word.mark_bits == 0
+            && self.raw_keys.last().is_some_and(|&last| {
+                matches!(
+                    action_for(self.config.input_method, last),
+                    Action::PlainLetter
+                )
+            })
+    }
+
     fn should_restore_bracket_word(&self, boundary_key: char) -> bool {
         if !self.config.restore_invalid_word || !self.config.spell_check || !self.transformed {
+            return false;
+        }
+        if !self
+            .word
+            .letters
+            .first()
+            .is_some_and(|letter| letter.mark == Mark::Hook)
+        {
             return false;
         }
         let first = self.raw_keys.first().copied();
@@ -1256,22 +1428,18 @@ impl Engine {
         key: char,
         base: char,
         upper: bool,
-        previously_mapped: Option<char>,
+        _previously_mapped: Option<char>,
     ) -> bool {
-        if (self.after_symbol || (key == ']' && self.after_open_square_space))
-            && !self.is_composing()
-        {
-            // "a[0]", "){", and "- [ ]" are code or markdown, not ơ and ư.
+        let closes_open_bracket = (key == ']' && self.open_square_brackets > 0)
+            || (key == '}' && self.open_curly_braces > 0);
+        if closes_open_bracket || (self.after_symbol && !self.is_composing()) {
+            // "a[0]", "){", "- [ ]", and "array[n]" are code or markdown, not ơ and ư.
             return false;
-        }
-        if self.undo_mapped_letter(key, base, previously_mapped) {
-            return true;
         }
         self.push_mapped_letter(key, base, upper)
     }
 
-    /// Pressing a mapped key twice turns the mapped letter back into the key.
-    fn undo_mapped_letter(
+    fn pop_matching_mapped_letter(
         &mut self,
         key: char,
         base: char,
@@ -1285,6 +1453,19 @@ impl Engine {
             return false;
         }
         self.word.pop();
+        true
+    }
+
+    /// Pressing a mapped key twice turns the mapped letter back into the key.
+    fn undo_mapped_letter(
+        &mut self,
+        key: char,
+        base: char,
+        previously_mapped: Option<char>,
+    ) -> bool {
+        if !self.pop_matching_mapped_letter(key, base, previously_mapped) {
+            return false;
+        }
         self.undo_with_literal(key);
         true
     }

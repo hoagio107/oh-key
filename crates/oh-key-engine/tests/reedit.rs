@@ -239,6 +239,18 @@ fn finishing_without_a_boundary_key_forgets_the_word() {
     assert!(!engine.is_composing());
 }
 
+#[test]
+fn backspace_updates_open_bracket_tracking() {
+    check_table(
+        &[
+            ("[[<]", "ư"),
+            ("array[a<]", "array[]"),
+            ("array[a<< nh]", "array như"),
+        ],
+        telex,
+    );
+}
+
 /// Deleting the end of a word and typing it again keeps the letter the mark key undid:
 /// "different" shows "diferent" until the space.
 #[test]
